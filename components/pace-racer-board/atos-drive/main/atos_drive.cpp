@@ -511,7 +511,10 @@ std::atomic<float> g_rl_volts{0.0f};
 // and the sampler's slew filter rejects jumps above 5 A. Measured on the drone
 // bench the response is far smaller (0.25 V -> 0.59 A, dead-time dominated), so
 // the cap is open to 1 V for HFI testing; watch 'rej' and max|A| in 's'.
-static constexpr float kHfiMaxVolts = 1.0f;
+// The cap scales with inductance: per-tick current step = Vh * 50 us / L, so
+// the same ~1.7 A step budget is ~5 V on the NineBot (336 uH) and more on the
+// hub (804 uH). 6 V keeps the step under ~1 A on both.
+static constexpr float kHfiMaxVolts = motor::kObsL < 20e-6f ? 1.0f : 6.0f;
 // Dead-time compensation ('dtc <V> [band_A]'): each phase loses ~Vdt of average
 // voltage in the direction of its current (measured 0.13 V at 24 V / 20 kHz on
 // the drone bench, = 3.6 A of offset at 36 mohm). Added per phase before the
