@@ -50,7 +50,11 @@ inline constexpr float kDefaultVoltLimit = 8.0f; // back-EMF at 60 rpm is 2.5 V,
 // in halls-sensorless for the procedure.
 inline constexpr const char *kName = "hub20";
 inline constexpr int kPolePairs = 20;
+#ifdef ATOS_ENC_GEAR // -DATOS_ENC_GEAR=1 (or -1): MT6701 magnet directly on the hub, sign = sense vs drive
+inline constexpr float kEncGear = (float)ATOS_ENC_GEAR;
+#else
 inline constexpr float kEncGear = 2.5f; // (dyno MT6701 mount; the chair uses the quadrature encoder)
+#endif
 // N.m/A = 1.5 * pp * lambda. 17 N.m at 10.9 A peak = 7.7 A RMS, which is the
 // datasheet's rated 7.5 A (RMS) within 3 %.
 inline constexpr float kKt = 1.56f;
@@ -67,7 +71,11 @@ inline constexpr float kObsLambda = 0.052f;
 // Bus, V. SVPWM scales duties by this, so it must be the real bus or every
 // commanded volt lands short. 45 V was the bench series supply; the chair's
 // 48 V pack sits 46-50 V, re-check with the 'mi' line against the pack.
+#ifdef ATOS_VBUS // -DATOS_VBUS=48: the racer bench supply
+inline constexpr float kBusVoltage = (float)ATOS_VBUS;
+#else
 inline constexpr float kBusVoltage = 45.0f;
+#endif
 // Current-loop PI at the validated 169 rad/s closed-loop bandwidth
 // (Kp/L = 169, Ki/Kp = R/L), from the measured R and L.
 inline constexpr float kDefaultKp = 0.136f; // V/A
