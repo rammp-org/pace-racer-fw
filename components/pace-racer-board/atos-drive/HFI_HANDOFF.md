@@ -4,6 +4,8 @@ Read this first in a new session. Everything below was verified on hardware toda
 Memory notes with the same facts: `drone-motor-hfi-bench`, `mho984-scope-capture`,
 `rigol-dp2031-lan-scpi`.
 
+> **2026-10-30: work moved to the ZLTech hub motor (hub20) on the PACE racer. Start with `HUB20_HANDOFF.md`.**
+
 ## START HERE (2026-10-24 ~00:30): state after the parallel-agent night
 
 Branch `alexchunlin/high-frequency-injection` @ the latest merge contains all five worker branches
