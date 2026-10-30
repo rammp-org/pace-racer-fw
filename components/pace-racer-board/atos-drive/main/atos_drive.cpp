@@ -556,6 +556,23 @@ std::atomic<int> g_hrot_left{0};
 std::atomic<float> g_hrot_volts{0.0f};
 std::atomic<int> g_hrot_div{8};        // ticks per injection revolution: 4 or 8
 std::atomic<int> g_smed{1};
+// HFI glitch rejector ('hrej <A>'). While injecting, the sampler bypasses its median
+// and widens the slew gate (raw mode), so single-sample ADC glitches (2.5-4.9 A every
+// ~2 ms on the hub bench) reach the demod and the current loop. Per measured phase,
+// each fresh sample is predicted as the last accepted one plus that phase's increment
+// one injection cycle earlier: the injection pattern repeats, so its steps cancel and
+// only the fundamental's change and noise remain. A sample further than the threshold
+// from the prediction is replaced by it, at most kHrejMaxRun times in a row; then the
+// raw value is taken (a real level move). The increment ring never learns a rejected
+// sample or a level jump, so neither echoes a cycle later. Runs while hrot/hrt inject
+// in raw mode. -1 = auto: kHrejAutoSteps x the per-tick injection step Vh*Ts/L, at
+// least kHrejMinAmps (1.24 A at 5 V on the hub); 0 = off. Offline replay of a hub
+// capture (tools/hfi_bench/hrej_replay.py): theta noise 25 -> 5.8 deg at lpf 0.025.
+std::atomic<float> g_hrej_amps{-1.0f};
+std::atomic<uint32_t> g_hrej_n{0}, g_hrej_esc{0}; // rejected samples / escapes (raw taken after a run)
+static constexpr float kHrejAutoSteps = 4.0f;
+static constexpr float kHrejMinAmps = 0.6f;
+static constexpr int kHrejMaxRun = 2;
 // Continuous rotating-injection tracker ('hrt <Vh> [ns_re ns_im off_deg]'):
 // fs/8 vector, each phase demodulated on its fresh samples through a one-cycle
 // boxcar (exact DC / other-sequence rejection), P/N solved per tick, low-passed.
@@ -894,6 +911,50 @@ IRAM_ATTR void foc_task_fn(void *) {
     const int fresh_ph = g_sampler.fresh_phase(); // label read with the currents, not 400 lines later
     i3[px] = g_sampler.amps_x();
     i3[py] = g_sampler.amps_y();
+    {
+      // HFI glitch rejector (see g_hrej_amps), before anything reads the currents.
+      const bool hrot_inj = g_hrot_left.load(std::memory_order_relaxed) > 0;
+      const float rvh = hrot_inj ? g_hrot_volts.load(std::memory_order_relaxed) : g_hrt_volts.load(std::memory_order_relaxed);
+      const int rdiv = hrot_inj ? g_hrot_div.load(std::memory_order_relaxed) : 8; // hrt is fs/8
+      float thr = g_hrej_amps.load(std::memory_order_relaxed);
+      if (thr < 0.0f)
+        thr = std::max(kHrejMinAmps, kHrejAutoSteps * rvh * 50e-6f / motor::kObsL);
+      static float rj_inc[32][3] = {}, rj_acc[3] = {};
+      static int rj_k = 0, rj_run[3] = {};
+      static bool rj_seen[3] = {};
+      if (rvh > 0.0f && thr > 0.0f && g_sampler.raw_mode()) {
+        const int slot = rj_k & 31, prev = (rj_k - rdiv) & 31;
+        for (const int f : {px, py}) {
+          const float pinc = rj_inc[prev][f];
+          rj_inc[slot][f] = 0.0f;
+          if (fresh_ph != f && fresh_ph != 3) {
+            if (rj_seen[f]) i3[f] = rj_acc[f]; // stale: the sampler still holds the raw (maybe the glitch)
+            continue;
+          }
+          float v = i3[f], dv = v - rj_acc[f];
+          if (rj_seen[f] && rj_k >= rdiv + 4 && fabsf(v - (rj_acc[f] + pinc)) > thr) {
+            if (rj_run[f] < kHrejMaxRun) {
+              rj_run[f]++;
+              v = rj_acc[f] + pinc;
+              g_hrej_n.fetch_add(1, std::memory_order_relaxed);
+            } else {
+              rj_run[f] = 0;
+              g_hrej_esc.fetch_add(1, std::memory_order_relaxed);
+            }
+            dv = pinc; // neither a glitch nor a level jump is pattern
+          } else {
+            rj_run[f] = 0;
+          }
+          rj_inc[slot][f] = rj_seen[f] ? dv : 0.0f;
+          rj_seen[f] = true;
+          rj_acc[f] = i3[f] = v;
+        }
+        rj_k++;
+      } else if (rj_k != 0) {
+        rj_k = 0;
+        for (int f = 0; f < 3; f++) { rj_run[f] = 0; rj_seen[f] = false; for (auto &r : rj_inc) r[f] = 0.0f; }
+      }
+    }
     i3[3 - px - py] = -(i3[px] + i3[py]);
     const auto ab = foc::clarke(i3[0], i3[1]);
 
@@ -2997,7 +3058,7 @@ extern "C" void app_main(void) {
       "#        hofs <deg> | hs | hset <s0..s5 deg> | enc   SPIN: run [<A> <rpm> <ramp_s>] | stop\n"
       "#  ENC:  ecal [<A>] | eofs <deg> | erun <A> <rpm> [ramp] | eiq <A>\n"
       "#        epos <deg> [maxrpm] [A] | pg <kp> [kd] | rl [V] [ms] | cap ... | capdump\n"
-      "#        hscan <Vh> [Id] | hrot <Vh> [ms] [4|8] | smed <0|1|2> | hrt [Vh [ns_re ns_im off]] | hrtg kp ki lpfP [drive] [lpfN] [emax_deg] | hseed enc|pol|none | hpol [Vp] [bias] [ms] [blocks] [metric] [psi] | hrtm ktj bj l3 [coul] [i0] [stic] | hrtk ca cb | hrtz ge_deg [tau_ms] | hrtb per_ms wid_ms settle_ms [boost] [cout] [wmax] | hrtn kr ki br bi | cff cog [coul] | xsl kp kd ki [rate] [tau_ms] [emax] [eback] | hrtc c_abs c_q2 c_d [c_q] | hid <A> | hfi [Vh [Id [track]]] | hfig <kp> <ki> [lag] [sign] [half] | dtc <V> [band]\n"
+      "#        hscan <Vh> [Id] | hrot <Vh> [ms] [4|8] | smed <0|1|2> | hrej [A] | hrt [Vh [ns_re ns_im off]] | hrtg kp ki lpfP [drive] [lpfN] [emax_deg] | hseed enc|pol|none | hpol [Vp] [bias] [ms] [blocks] [metric] [psi] | hrtm ktj bj l3 [coul] [i0] [stic] | hrtk ca cb | hrtz ge_deg [tau_ms] | hrtb per_ms wid_ms settle_ms [boost] [cout] [wmax] | hrtn kr ki br bi | cff cog [coul] | xsl kp kd ki [rate] [tau_ms] [emax] [eback] | hrtc c_abs c_q2 c_d [c_q] | hid <A> | hfi [Vh [Id [track]]] | hfig <kp> <ki> [lag] [sign] [half] | dtc <V> [band]\n"
       "#  g <kp> <ki> | sg <kp> <ki> | mp/og ... | f | e 1\n"
       "#  limits: lim <target_A> <trip_A> | vl <volts> | tl <degC> | vds <0-4>\n"
       "#gains kp={:.5g} ki={:.5g} | obs R={:.4g} L={:.4g}uH lam={:.5g} fg={:.4g} "
@@ -3831,6 +3892,18 @@ extern "C" void app_main(void) {
                    g_hrt_rpm.load(), g_hrt_guard_deg.load(), g_hrt_guard_err.load(), g_hrt_errmax.load(), g_hrt_zgated.load(),
                    g_hrt_zn.load());
       }
+    } else if (strncmp(line, "hrej", 4) == 0 && (line[4] == ' ' || line[4] == '\0')) {
+      // hrej [<A>] — HFI glitch rejector threshold (see g_hrej_amps): -1 auto, 0 off. Counters reset on set.
+      float thr = 0.0f;
+      if (sscanf(line, "hrej %f", &thr) == 1) {
+        g_hrej_amps.store(thr < 0.0f ? -1.0f : thr);
+        g_hrej_n.store(0); g_hrej_esc.store(0);
+      }
+      const float a = g_hrej_amps.load();
+      const float vh = g_hrot_left.load() > 0 ? g_hrot_volts.load() : g_hrt_volts.load();
+      fmt::print("#hrej thr={:.2f} A{} rejected={} escapes={}\n",
+                 a < 0.0f ? std::max(kHrejMinAmps, kHrejAutoSteps * vh * 50e-6f / motor::kObsL) : a,
+                 a < 0.0f ? " (auto)" : a == 0.0f ? " (off)" : "", g_hrej_n.load(), g_hrej_esc.load());
     } else if (sscanf(line, "smed %d", &x) == 1) {
       // Sampler median-of-3: 1 = auto (bypassed while injecting), 0 = always off, 2 = always on
       g_smed.store(std::clamp(x, 0, 2));
