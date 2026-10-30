@@ -580,7 +580,10 @@ static constexpr int kHscanAngles = 36;
 // the two fresh-only phase phasors (capdump rows 2-3) with no stale data.
 std::atomic<int> g_hrot_left{0};
 std::atomic<float> g_hrot_volts{0.0f};
-std::atomic<int> g_hrot_div{8};        // ticks per injection revolution: 4 or 8
+// 'hrot ... 16' (1.25 kHz, quieter) gives each phase 8 fresh phasors per cycle; the
+// same solve applies.
+std::atomic<int> g_hrot_div{8};        // ticks per injection revolution: 4, 8 or 16
+std::atomic<int> g_hrt_div{8};         // hrt injection: 8 (fs/8) or 16 (fs/16), taken at hrt start
 std::atomic<int> g_smed{1};
 // HFI glitch rejector ('hrej <A>'). While injecting, the sampler bypasses its median
 // and widens the slew gate (raw mode), so single-sample ADC glitches (2.5-4.9 A every
@@ -941,7 +944,7 @@ IRAM_ATTR void foc_task_fn(void *) {
       // HFI glitch rejector (see g_hrej_amps), before anything reads the currents.
       const bool hrot_inj = g_hrot_left.load(std::memory_order_relaxed) > 0;
       const float rvh = hrot_inj ? g_hrot_volts.load(std::memory_order_relaxed) : g_hrt_volts.load(std::memory_order_relaxed);
-      const int rdiv = hrot_inj ? g_hrot_div.load(std::memory_order_relaxed) : 8; // hrt is fs/8
+      const int rdiv = hrot_inj ? g_hrot_div.load(std::memory_order_relaxed) : g_hrt_div.load(std::memory_order_relaxed);
       float thr = g_hrej_amps.load(std::memory_order_relaxed);
       if (thr < 0.0f)
         thr = std::max(kHrejMinAmps, kHrejAutoSteps * rvh * 50e-6f / motor::kObsL);
@@ -1504,7 +1507,7 @@ IRAM_ATTR void foc_task_fn(void *) {
       if (rot_left_total == 0) {
         rot_left_total = left; rot_k = 0; rot_n = 0; rot_pr = rot_pi = rot_nr = rot_ni = 0.0f;
         for (int f = 0; f < 3; f++) { rot_cr[f] = rot_ci[f] = 0.0f; rot_cn[f] = 0; }
-        rot_div = g_hrot_div.load(std::memory_order_relaxed) == 8 ? 8 : 4;
+        rot_div = g_hrot_div.load(std::memory_order_relaxed);
       }
       // demod this tick's current with THIS tick's phasor (constant latency phases cancel in arg(N)+arg(P))
       const float phi = kTwoPi * (float)(rot_k % rot_div) / (float)rot_div;
@@ -1530,7 +1533,7 @@ IRAM_ATTR void foc_task_fn(void *) {
         g_cap_buf[1][0] = rot_nr * inv; g_cap_buf[1][1] = rot_ni * inv; g_cap_buf[1][2] = vr;
         // Per-phase solve. Phase f sees i_f = Re(i e^{-j phi_f}), phi_f = 120 f deg, so
         // C_f = (P a_f + M b_f) / 2 with a_f = e^{-j phi_f}, b_f = conj(a_f), M = conj(N).
-        // Two fresh phases -> two equations -> P and N. Valid for div 8 only (div 4
+        // Two fresh phases -> two equations -> P and N. Valid for div 8 and 16 (div 4
         // gives each phase just two phasors per cycle).
         int fa = -1, fb = -1;
         for (int f = 0; f < 3; f++) {
@@ -1562,29 +1565,34 @@ IRAM_ATTR void foc_task_fn(void *) {
     {
       using cf = std::complex<float>;
       static int hrt_k = 0, hrt_ticks = 0;
-      static cf hrt_ring[3][4]; static int hrt_ri[3] = {}, hrt_fill[3] = {};
+      static int hdiv = 8, hm = 4; // injection ticks per cycle; fresh samples per phase per cycle (hdiv / 2)
+      static cf hrt_ring[3][8]; static int hrt_ri[3] = {}, hrt_fill[3] = {};
       static cf hrt_P{0.0f, 0.0f}, hrt_N{0.0f, 0.0f};
       static float th_hat = 0.0f, w_hat = 0.0f, d_hat = 0.0f;
       static int pol_left = 0, pol_hold = 0; // polarity test ticks to go; tracker freeze after it
       if (hrt_on && hfi_on) {
+        if (hrt_ticks > 0 && g_hrt_div.load(std::memory_order_relaxed) != hdiv)
+          hrt_ticks = 0; // div changed without a tick of 'hrt 0' in between: restart
         if (hrt_ticks == 0) {
           hrt_k = 0;
+          hdiv = g_hrt_div.load(std::memory_order_relaxed) == 16 ? 16 : 8;
+          hm = hdiv / 2;
           for (int f = 0; f < 3; f++) { hrt_ri[f] = 0; hrt_fill[f] = 0; for (auto &z : hrt_ring[f]) z = 0.0f; }
           hrt_P = hrt_N = 0.0f; w_hat = d_hat = 0.0f;
         }
         hrt_ticks++;
         {
-          static float fa_ring[8] = {}, fb_ring[8] = {};
-          fa_ring[hrt_k & 7] = ab.alpha; fb_ring[hrt_k & 7] = ab.beta;
+          static float fa_ring[16] = {}, fb_ring[16] = {};
+          fa_ring[hrt_k & (hdiv - 1)] = ab.alpha; fb_ring[hrt_k & (hdiv - 1)] = ab.beta;
           float sa = 0.0f, sb = 0.0f;
-          for (int j = 0; j < 8; j++) { sa += fa_ring[j]; sb += fb_ring[j]; }
-          g_hrt_ifa.store(sa * 0.125f, std::memory_order_relaxed); g_hrt_ifb.store(sb * 0.125f, std::memory_order_relaxed);
+          for (int j = 0; j < hdiv; j++) { sa += fa_ring[j]; sb += fb_ring[j]; }
+          g_hrt_ifa.store(sa / hdiv, std::memory_order_relaxed); g_hrt_ifb.store(sb / hdiv, std::memory_order_relaxed);
         }
         // Fundamental current in the theta_hat frame (feed-forward and offset comp),
         // once per injection cycle: the FOC task has no per-tick budget left for trig
         // (espp fast_sin rounds in double; per-tick it starved the console for seconds).
         static float id_h = 0.0f, iq_h = 0.0f, a_cog = 0.0f;
-        if ((hrt_k & 7) == 0) {
+        if ((hrt_k & (hdiv - 1)) == 0) {
           const float fa0 = g_hrt_ifa.load(std::memory_order_relaxed), fb0 = g_hrt_ifb.load(std::memory_order_relaxed);
           const float c = espp::fast_cos(th_hat), sn = espp::fast_sin(th_hat);
           id_h = fa0 * c + fb0 * sn;
@@ -1598,21 +1606,24 @@ IRAM_ATTR void foc_task_fn(void *) {
             a_cog = 0.0f;
           }
         }
-        static constexpr float kC8[8] = {1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f, 0.0f, 0.70710678f};
-        const float cph = kC8[hrt_k & 7], sph = kC8[(hrt_k + 6) & 7]; // sin(x) = cos(x - 90 deg)
+        static constexpr float kH16[16] = {1.0f, 0.92387953f, 0.70710678f, 0.38268343f, 0.0f, -0.38268343f,
+                                           -0.70710678f, -0.92387953f, -1.0f, -0.92387953f, -0.70710678f,
+                                           -0.38268343f, 0.0f, 0.38268343f, 0.70710678f, 0.92387953f};
+        const int ph16 = (hrt_k * (16 / hdiv)) & 15;                     // injection phase in 22.5 deg steps
+        const float cph = kH16[ph16], sph = kH16[(ph16 + 12) & 15];      // sin(x) = cos(x - 90 deg)
         const int f = fresh_ph;
         if (f >= 0 && f <= 2) {
           hrt_ring[f][hrt_ri[f]] = cf(i3[f] * cph, -i3[f] * sph); // i_f e^{-j phi}
-          hrt_ri[f] = (hrt_ri[f] + 1) & 3;
-          if (hrt_fill[f] < 4) hrt_fill[f]++;
+          hrt_ri[f] = (hrt_ri[f] + 1) % hm;
+          if (hrt_fill[f] < hm) hrt_fill[f]++;
         }
         const int fa = g_sampler.phase_x(), fb = g_sampler.phase_y();
         bool have = false;
-        if (hrt_fill[fa] == 4 && hrt_fill[fb] == 4) {
-          // one injection cycle per phase: C_f = 2 * mean = (P a_f + conj(N) b_f)
+        if (hrt_fill[fa] == hm && hrt_fill[fb] == hm) {
+          // one injection cycle per phase (hm fresh samples): C_f = 2 * mean = (P a_f + conj(N) b_f)
           cf c1 = 0.0f, c2 = 0.0f;
-          for (int j = 0; j < 4; j++) { c1 += hrt_ring[fa][j]; c2 += hrt_ring[fb][j]; }
-          c1 *= 0.5f; c2 *= 0.5f;
+          for (int j = 0; j < hm; j++) { c1 += hrt_ring[fa][j]; c2 += hrt_ring[fb][j]; }
+          c1 *= 2.0f / hm; c2 *= 2.0f / hm;
           // Phase-pair constants change only with 'p x y': cache them.
           static int pa = -1, pb = -1; static cf a1, a2, b1, b2, inv_det;
           if (fa != pa || fb != pb) {
@@ -1638,7 +1649,7 @@ IRAM_ATTR void foc_task_fn(void *) {
           static float p_mag = 0.0f, b_rot = 0.0f, conf = 1.0f;
           const float kre = g_hrt_k_re.load(std::memory_order_relaxed), kim = g_hrt_k_im.load(std::memory_order_relaxed);
           const cf ifc(g_hrt_ifa.load(std::memory_order_relaxed), g_hrt_ifb.load(std::memory_order_relaxed));
-          if ((hrt_k & 7) == 0) {
+          if ((hrt_k & (hdiv - 1)) == 0) {
             p_mag = std::abs(hrt_P);
             const float m2 = std::norm(ifc);
             b_rot = atan2f(g_hrt_b_im.load(std::memory_order_relaxed) * m2,
@@ -3092,7 +3103,7 @@ extern "C" void app_main(void) {
       "#        hofs <deg> | hs | hset <s0..s5 deg> | enc   SPIN: run [<A> <rpm> <ramp_s>] | stop\n"
       "#  ENC:  ecal [<A>] | eofs <deg> | ecc [c1 s1 c2 s2 c3 s3] | erun <A> <rpm> [ramp] | eiq <A>\n"
       "#        epos <deg> [maxrpm] [A] | pg <kp> [kd] | rl [V] [ms] | cap ... | capdump\n"
-      "#        hscan <Vh> [Id] | hrot <Vh> [ms] [4|8] | smed <0|1|2> | hrej [A] | hrt [Vh [ns_re ns_im off]] | hrtg kp ki lpfP [drive] [lpfN] [emax_deg] | hseed enc|pol|none | hpol [Vp] [bias] [ms] [blocks] [metric] [psi] | hrtm ktj bj l3 [coul] [i0] [stic] | hrtk ca cb | hrtz ge_deg [tau_ms] | hrtb per_ms wid_ms settle_ms [boost] [cout] [wmax] | hrtn kr ki br bi | cff cog [coul] | xsl kp kd ki [rate] [tau_ms] [emax] [eback] | hrtc c_abs c_q2 c_d [c_q] | hid <A> | hfi [Vh [Id [track]]] | hfig <kp> <ki> [lag] [sign] [half] | dtc <V> [band]\n"
+      "#        hscan <Vh> [Id] | hrot <Vh> [ms] [4|8|16] | smed <0|1|2> | hrej [A] | hrt [Vh [ns_re ns_im off [8|16]]] | hrtg kp ki lpfP [drive] [lpfN] [emax_deg] | hseed enc|pol|none | hpol [Vp] [bias] [ms] [blocks] [metric] [psi] | hrtm ktj bj l3 [coul] [i0] [stic] | hrtk ca cb | hrtz ge_deg [tau_ms] | hrtb per_ms wid_ms settle_ms [boost] [cout] [wmax] | hrtn kr ki br bi | cff cog [coul] | xsl kp kd ki [rate] [tau_ms] [emax] [eback] | hrtc c_abs c_q2 c_d [c_q] | hid <A> | hfi [Vh [Id [track]]] | hfig <kp> <ki> [lag] [sign] [half] | dtc <V> [band]\n"
       "#  g <kp> <ki> | sg <kp> <ki> | mp/og ... | f | e 1\n"
       "#  limits: lim <target_A> <trip_A> | vl <volts> | tl <degC> | vds <0-4>\n"
       "#gains kp={:.5g} ki={:.5g} | obs R={:.4g} L={:.4g}uH lam={:.5g} fg={:.4g} "
@@ -3683,7 +3694,7 @@ extern "C" void app_main(void) {
       float vh = 0.05f;
       int ms = 1000, div = g_hrot_div.load();
       sscanf(line, "hrot %f %d %d", &vh, &ms, &div);
-      g_hrot_div.store(div == 4 ? 4 : 8);
+      g_hrot_div.store(div == 4 ? 4 : div == 16 ? 16 : 8);
       vh = std::clamp(vh, 0.0f, kHfiMaxVolts);
       ms = std::clamp(ms, 50, 5000);
       if (!g_sampler.is_enabled()) {
@@ -3897,19 +3908,21 @@ extern "C" void app_main(void) {
       }
     } else if (strncmp(line, "hrt", 3) == 0 && (line[3] == ' ' || line[3] == '\0')) {
       float vh = -1.0f, nr = g_hrt_ns_re.load(), ni = g_hrt_ns_im.load(), off = g_hrt_off.load() * (180.0f / 3.14159265f);
-      const int got = sscanf(line, "hrt %f %f %f %f", &vh, &nr, &ni, &off);
+      int div = g_hrt_div.load();
+      const int got = sscanf(line, "hrt %f %f %f %f %d", &vh, &nr, &ni, &off, &div);
       if (got >= 1) {
         if (vh > 0.0f && !g_sampler.is_enabled()) {
           fmt::print("! sampler disabled — 'e 1' first\n");
         } else {
           g_hrt_ns_re.store(nr); g_hrt_ns_im.store(ni); g_hrt_off.store(off * (3.14159265f / 180.0f));
+          if (got >= 5 && g_hrt_volts.load() <= 0.0f) g_hrt_div.store(div == 16 ? 16 : 8); // only between runs
           if (vh > 0.0f) {
             uncoast();
             const int m = g_mode.load();
             if (m != HOLD && m != SPIN && m != HALL) g_mode.store(HOLD);
           }
           g_hrt_volts.store(std::clamp(vh, 0.0f, kHfiMaxVolts));
-          fmt::print("#hrt {:.3f} V fs/8, Ns {:.4f}{:+.4f}j A, off {:.1f} deg\n", g_hrt_volts.load(), nr, ni, off);
+          fmt::print("#hrt {:.3f} V fs/{}, Ns {:.4f}{:+.4f}j A, off {:.1f} deg\n", g_hrt_volts.load(), g_hrt_div.load(), nr, ni, off);
         }
       } else {
         const float pr = g_hrt_pr.load(), pi = g_hrt_pi.load(), nr2 = g_hrt_nr.load(), ni2 = g_hrt_ni.load();
