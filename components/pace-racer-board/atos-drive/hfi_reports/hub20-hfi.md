@@ -216,3 +216,125 @@ cross-region checks | `hrt_run.py` hrt logging with an absolute encoder anchor, 
 `hrt_stats.py` mod-180 stats + branch flips | `ncap.py` raw per-cycle N/P spectra | `tickcap.py` per-tick current under
 injection | `glitch_replay.py` offline demod with glitch rejection | `m8_analyze.py` error vs true id/iq |
 `make_figs_hub20.py` the five figures.
+
+## Fixes 1-4 (2026-10-30)
+
+Commits bb71213 (rejector), 3d605d9 (encoder correction), 9e5951b (fs/16), 5b2a39b (xrun config + scripts). Image on the
+board: `v0.1.0-64-g3d605d9-dirty` on ota_1 (built from the 9e5951b tree before that commit; `usb_reset.py --info`
+checked after flash and after the VM cycle). Build dir `build-hub48c`. Raw data `/tmp/hfi/fix/d/`. Halls are now
+connected. All HFI-driven tests ran with `hguard 60`.
+
+### Fix 1: glitch rejector (`hrej`)
+In the FOC task, before Clarke, per measured phase, only while hrot/hrt inject in raw mode. The prediction is the last
+accepted sample plus the same phase's increment one injection cycle earlier, so the injection steps cancel. A sample
+more than the threshold off is replaced by the prediction, at most 2 times in a row; then the raw value is taken.
+Rejected samples and escapes store the predicted increment, so a glitch or a real level jump never echoes a cycle later.
+(A first version that learned increments from held values diverged in the replay at 0.6 A.) Default `hrej -1` = auto
+`max(0.6 A, 4 Vh Ts / L)` = 1.24 A at 5 V on hub20; `hrej 0` = off; `hrej` prints the threshold and counters. It feeds
+the current loop too, so a glitch no longer kicks the PI. The sampler's trip and plausibility gates are untouched.
+
+| check | off | on |
+|---|---|---|
+| offline replay of `tick_v5` (firmware-exact demod, `hrej_replay.py`), theta sd, lpf 0.025 / 0.05 / 0.2 | 25.0 / 21.8 / 17.8 deg | **5.8** / 8.5 / 13.3 deg |
+| same, \|N\| (true \|Nr\| 0.044 A) | 0.078 A | 0.044 A |
+| synthetic fs/8 and fs/16, 2 A steps (tau 1 ms), 0.15 A/tick ramp, noise, no glitches | | 0 rejects, P and N identical |
+| bench per-tick captures, pattern outliers > 1 A per 150 ms (3 each) | 12 / 47 / 0 | 1 / 1 / 0 |
+| bench per-tick \|N\| | 0.050-0.073 A | 0.049 A |
+| bench standstill hat-true sd, lpf 0.01/0.2 (`hrt_run.py`, 3 s) | 5.8 | 4.9 / 5.4 |
+| bench standstill hat-true sd, lpf 0.2/0.2 | 4.1 | 3.6 / 4.6 |
+
+Today's glitch rate was lower and burstier than in the morning capture (0-47 outliers per 150 ms vs 22), so the bench
+standstill gain is smaller than the replay predicts. About 50 rejects/s at 5 V; escapes 0-6 per run, except 36 in one run.
+
+### Fix 2: encoder eccentricity in firmware (`ecc`, NVS `enc_ecc`)
+`ecc c1 s1 c2 s2 c3 s3` (deg elec, rotor = encoder + E(single-turn count angle)) is applied to the control-loop encoder
+angle (recomputed only when the count changes), the `enc`/`hrt`/`hpol` prints and `ecal`. Capture mode 2 (the fit's input)
+stays raw. Stored on this board: **`ecc -5.56 1.20 -8.58 -11.91 -0.40 -0.72`** (peak 20 deg). `hrt_run.py` skips its
+offline E when `ecc` reports on=1.
+- Truth check via the halls: hall edges against the corrected encoder have **2-4 deg sd per edge, 0.4-2.3 deg
+  direction hysteresis and sector widths 58.4-61.1 deg**. The I/f `hcal` table matches these centres to **2.1 deg sd**
+  (mean +0.1). That is two independent sensors agreeing everywhere on the wheel, against the 20 deg error before.
+- xrun ±5 rpm, error seen by the guard: raw-encoder sd 15.3-16.2 deg before, 9.4-13.6 deg after (the same as
+  the true error). One of the four "before" runs tripped the guard at 6.8 s with errmax 65.9 vs the raw encoder.
+
+### Fix 3: fs/16 (`hrot <Vh> <ms> 16`, `hrt <Vh> <ns_re> <ns_im> <off> 16`)
+hrt's per-phase boxcar now holds div/2 fresh samples (8 at fs/16), the fundamental boxcar spans div ticks, and the phasor
+comes from a 22.5 deg table. The solve is unchanged and exact on synthetic fresh-phase data at both divs. Div changes
+only between runs. The rejector follows the active div.
+
+| | fs/8, 5 V | fs/16, 2.5 V | fs/16, 5 V |
+|---|---|---|---|
+| \|P\| (hrot, one position) | 0.33 A | 0.33 A | 0.66 A |
+| encoder-truth scan, \|Nr\|/\|P\| | 12.8-13.1 % | **13.9 %** (\|Nr\| 0.047 A, resid 0.009) | |
+| calibration fit | 4.8 rms / 13 max | 4.2 rms / 11.6 max | |
+| standstill hrt, meas-true / hat-true sd (2 runs) | 14.5 / 5.2-5.4 deg | **11.2 / 5.2-6.5 deg** | |
+| xrun ±5 rpm, 10.5 s | 7/7 held, sd 9.4-13.6, max 32-50 | **2/2 held, sd 8.1 / 10.6, max 30 / 31** | |
+
+fs/16 calibration: **`hrt 2.5 -0.0000 -0.0031 169.9 16`** (one scan, wheel 163-180 deg; a repeat scan failed to
+align and was discarded). Half the injection voltage gives the same tracking. Audible tone not assessed (Alex was not
+asked). One fs/16 start seeded on the wrong 180 deg branch (encoder seed, then a flip before the capture armed);
+CHECKSEED re-seeds xrun starts.
+
+### Fix 4: low-speed xrun (config, no code)
+With fixes 1 and 2 the existing speed PI holds ±5 rpm. Gains compared (fig `hub20_xrun_fixes.png`, `xrun_summary.py`,
+held = no guard condition, i.e. >60 deg for 10 ms, within 10.5 s):
+
+| config (hrtg 150 7500 0.2 0 0.2 20) | held 10 s | hat-true sd | wheel speed ripple (sd, 50 ms) |
+|---|---|---|---|
+| before: sg 0.08 0.5, `hrej 0`, `ecc 0` | 3/4 | 9.8-14.3 | 3.6-4.9 rpm |
+| **sg 0.08 0.5** | **7/7** | 9.4-13.6 | **4.0-4.8 rpm** |
+| sg 0.25 0.5 (boot default) | 3/4 (loss at 0.37 s) | 12.4-13.3 | 8.5-8.8 rpm |
+| sg 0.04 0.3 | 5/6 (loss at 0.40 s) | 10.9-13.1 | 5.0-5.3 rpm |
+| xsl 1.0 0.02 1.0 / 0.5 0.01 0.5 (+ sg 0.08) | 2/4 (both reverse lost) | 9.3-11.8 | 3.5-4.3 rpm |
+
+Every loss was at breakaway (first 0.4 s) or a reverse start. Preset: `tools/hfi_bench/xrun_hub.sh <rpm>`. The wheel
+still moves stick-slip at 5 rpm (ripple ~4 rpm sd): that is friction against a free wheel's low load, not the estimator.
+
+### Halls
+`hs` sector steps cleanly in both directions (0 illegal, 0 glitch). **`hcal`** (I/f 3 A, ±30 rpm, 6 s each way):
+**`118.4 179.6 241.7 302.7 3.3 62.7`** (saved). Against the old hint `127.4 186.9 241.3 295.3 354.7 63.2`: -9.0 -7.3
++0.4 +7.4 +8.6 -0.5 deg; the hint sits 4.9 deg sd off the encoder-derived centres, hcal 2.1. Edges in the encoder frame
+(direction-averaged, `hall_edges_fit.py`, I/f ±0.5 rpm, 6-7 crossings per edge per direction): 0|1 151.9,
+1|2 211.8, 2|3 270.9, 3|4 331.9, 4|5 30.4, 5|0 91.3 deg elec.
+
+**HFI vs halls near edges** (fig `hub20_hall_vs_hfi.png`, `hall_vs_hfi.py`): error vs the corrected encoder, binned by
+distance to the nearest hall edge. "Hall" = the sector centre a hall drive uses at standstill.
+
+| distance to edge | 0-5 | 5-10 | 10-15 | 15-20 | 20-25 | 25-30 deg |
+|---|---|---|---|---|---|---|
+| hall sector centre, rms | 27.4 | 22.6 | 18.0 | 12.8 | 7.7 | 3.3 |
+| HFI observing (I/f 0.5 rpm, 1.2 A), rms | 13.6 | 13.3 | 13.3 | 10.9 | 9.4 | 9.0 |
+| HFI driving (xrun ±5 rpm), rms | 12.3 | 11.3 | 10.5 | 10.1 | 11.6 | 13.8 |
+
+Within ~18 deg of an edge, HFI is 1.5-2x better than the hall sector; mid-sector, the sector centre wins. Each hall edge
+is itself a 2-4 deg absolute angle event. So: run HFI for the start and between edges, re-anchor theta_hat at every
+hall edge, and take the 180 deg branch from the hall sector (one observing run flipped branch and spent 81 % of it on
+the wrong one; halls make that impossible).
+
+### Anomalies and faults
+- **DRV8353 fault 0x0602** once, at an `hrt 5` start during `erun -1` right after a polling run. Recovered with the VM
+  cycle (CH2/CH1 off, 4 s, on; `:APPL?` 24.000 V both). The board rebooted (power-on), NVS intact.
+- **12.5-13 ms sampler-ISR gaps with 11-13 A on one phase** (max|A| in `s`), three times. All three happened with the
+  console busy while injecting at 5 V: twice when a crashed script left `hrt` on and the next script opened the port,
+  and once while polling `hrt`+`enc` at 18 Hz for 25 s (the run just before the DRV fault). A frozen 5 V vector into
+  0.5 ohm reaches ~10 A in a few ms. Every other `s` window today showed ISR gaps of 89-154 us. No NVS write was reachable
+  in those sequences. Root cause NOT found. Mitigation in the scripts: `hrt_run.py` waits for slow replies and always
+  sends `stop` + `hrt 0` on exit, and `hall_edges.py` has `POLL=enc` for no-injection polling. Rule for now: no console
+  polling while injecting on this motor.
+- `erun` overspeeds at low setpoints: `erun 3 1` ran at 10.7 rpm (and earlier 5 -> 8.9). The likely cause is the BSP
+  encoder rpm reading 0 below a few counts per 1 ms update (`MIN_DIFF`), so the integrator winds up. Not fixed.
+- cavg reads ~47 us whenever HFI is on. That is the `defer_past_tez` busy-wait in `set_duties`, counted as compute
+  time, not a load regression (16-18 us otherwise).
+
+### Bench state left
+Motor stopped (coast), hrt off, en=1, no DRV fault. NVS: `eofs 273.6`, **`ecc` set (above)**, **hall table = hcal
+above**, `fb hall` unchanged. Runtime only: `hrej` auto (the default), `sg 0.08 0.5`, `hrt` div 16 with the fs/16 cal.
+Rigol SERIES 24+24 V, 3 A, CH1+CH2 ON (`:APPL?` checked). Lock released.
+
+### Next steps
+1. Find the 13 ms ISR gap (console traffic during injection) before any longer HFI drive session. Check with
+   `pcprobe` armed during a polling run at low Vh.
+2. Hall-anchored HFI: re-anchor theta_hat (and the 180 deg branch) on each hall edge, HFI between edges.
+3. fs/16 at 2.5 V as the default operating point once Alex has judged the tone; add a second-region fs/16 scan.
+4. Start (breakaway) robustness: all remaining xrun losses happen in the first 0.4 s.
+5. Fix the low-speed `erun` overspeed (encoder rpm below MIN_DIFF).
