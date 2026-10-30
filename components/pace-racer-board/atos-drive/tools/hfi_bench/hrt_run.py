@@ -1,7 +1,8 @@
 # hrt_run.py <out.npz> <every> <n> cmd[@wait] ... ARM cmd[@wait] ...
 # Setup cmds, then ARM = 'enc' + 'cap <every> <n> 5' in ONE write (absolute wheel anchor), then the test cmds; waits for
 # the capture, STOPS THE MOTOR, then dumps (never dump while driving). Cap mode 5 rows: enc elec, meas (mod 180), hat.
-# Truth = encoder elec + E(mech) (encoder eccentricity model from enc_profile.py, ENCFIX env, default hub profile).
+# Truth = encoder elec + E(mech) (encoder eccentricity model from enc_profile.py, ENCFIX env, default hub profile),
+# unless the firmware already corrects the encoder ('ecc' on=1): then the logged enc is the truth and E = 0.
 import serial, time, re, sys, os, glob, numpy as np
 out,every,n=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); cmds=sys.argv[4:]
 FIX=os.environ.get('ENCFIX','/tmp/hfi/hub/enc_profile_6a.npz'); CAPMODE=int(os.environ.get('CAPMODE','5'))
@@ -12,6 +13,7 @@ def cmd(c,wt=0.3):
     while time.time()-t<wt: b+=sp.read(8192)
     return b.decode(errors='replace')
 cmd('sq 1',0.2); acc0=None; t_arm=None
+if 'on=1' in cmd('ecc',0.3): FIX=''; print('> firmware ecc on: logged encoder is already corrected',flush=True)
 for c in cmds:
     wt=0.3
     if '@' in c: c,wt=c.rsplit('@',1); wt=float(wt)

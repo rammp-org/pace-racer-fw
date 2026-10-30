@@ -8,6 +8,9 @@
 //   enc_ofs  encoder -> electrical offset, rad ('ecal' result). NaN = unknown;
 //            the supervisor refuses to arm without it, because driving on a
 //            wrong offset is the detent-lock mistake from the hall bring-up.
+//   enc_ecc  encoder eccentricity, six harmonic coefficients in deg elec ('ecc'):
+//            an off-centre magnet reads up to ~20 deg elec off around the wheel
+//            (hub20 on the racer bench). Zero = no correction (factory default).
 //   hall     the six hall sector angles, deg ('hcal' result / 'hset'). NaN =
 //            uncalibrated. Restored at boot so a chair never needs 'hcal'.
 //   fb       which sensor commutates and measures the shaft: HALL (default,
@@ -40,6 +43,7 @@ inline constexpr const char *kNamespace = "atos";
 inline constexpr const char *kKeyAxis = "axis_id";
 inline constexpr const char *kKeyEncOfs = "enc_ofs";
 inline constexpr const char *kKeyHall = "hall_deg";
+inline constexpr const char *kKeyEncEcc = "enc_ecc";
 inline constexpr const char *kKeyFeedback = "fb";
 inline constexpr const char *kKeySpdKp = "spd_kp";
 inline constexpr const char *kKeySpdKi = "spd_ki";
@@ -51,6 +55,7 @@ inline const char *feedback_name(Feedback f) { return f == Feedback::ENCODER ? "
 struct AxisConfig {
   rammp::AxisId axis_id{rammp::AxisId::UNASSIGNED};
   float enc_ofs_rad{NAN};
+  std::array<float, 6> enc_ecc_deg{}; ///< c1 s1 c2 s2 c3 s3, rotor - encoder vs mech angle; 0 = off
   std::array<float, 6> hall_deg{NAN, NAN, NAN, NAN, NAN, NAN};
   Feedback feedback{Feedback::HALL};
   float spd_kp{NAN}, spd_ki{NAN}; ///< A/rpm, A/rpm-s; NaN = compiled default
@@ -122,6 +127,11 @@ inline bool load(AxisConfig &cfg, espp::Logger &logger) {
   if (nvs_get_blob(h, kKeyEncOfs, &ofs, &len) == ESP_OK && len == sizeof(float)) {
     cfg.enc_ofs_rad = ofs;
   }
+  len = sizeof(cfg.enc_ecc_deg);
+  std::array<float, 6> ecc{};
+  if (nvs_get_blob(h, kKeyEncEcc, ecc.data(), &len) == ESP_OK && len == sizeof(ecc)) {
+    cfg.enc_ecc_deg = ecc;
+  }
   len = sizeof(cfg.hall_deg);
   std::array<float, 6> hall{};
   if (nvs_get_blob(h, kKeyHall, hall.data(), &len) == ESP_OK && len == sizeof(hall)) {
@@ -172,6 +182,11 @@ inline bool save_axis(rammp::AxisId id, espp::Logger &logger) {
 inline bool save_enc_ofs(float ofs_rad, espp::Logger &logger) {
   return detail::write(
       logger, [&](nvs_handle_t h) { return nvs_set_blob(h, kKeyEncOfs, &ofs_rad, sizeof(ofs_rad)); });
+}
+
+inline bool save_enc_ecc(const std::array<float, 6> &deg, espp::Logger &logger) {
+  return detail::write(
+      logger, [&](nvs_handle_t h) { return nvs_set_blob(h, kKeyEncEcc, deg.data(), sizeof(deg)); });
 }
 
 inline bool save_hall(const std::array<float, 6> &deg, espp::Logger &logger) {

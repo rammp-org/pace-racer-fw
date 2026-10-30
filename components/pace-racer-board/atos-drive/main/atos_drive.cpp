@@ -474,6 +474,32 @@ std::atomic<int> g_theta_src{0};           // HALL-mode angle source: 0 = hall t
 std::atomic<bool> g_fb_hall{true};
 std::atomic<float> g_enc_ofs{0.0f};        // elec rad: th = kEncToElec*enc + ofs
 std::atomic<bool> g_enc_cal{false};        // offset known — gates erun/eiq
+// Encoder eccentricity ('ecc', NVS 'enc_ecc'): an off-centre magnet makes the MT6701
+// read a fixed, position-dependent error. rotor = encoder + E(phi), phi = single-turn
+// mechanical count angle, E = sum_k c_k cos(k phi) + s_k sin(k phi), k = 1..3, elec rad.
+// Fit: tools/hfi_bench/enc_profile.py (I/f both ways; capture mode 2 stays uncorrected).
+// Hub20 on the racer bench: up to 20 deg elec, see hfi_reports/hub20-hfi.md.
+std::atomic<float> g_enc_ecc[6] = {};
+static float enc_ecc_rad(int cnt) {
+  float c[6];
+  bool any = false;
+  for (int k = 0; k < 6; k++) {
+    c[k] = g_enc_ecc[k].load(std::memory_order_relaxed);
+    any |= c[k] != 0.0f;
+  }
+  if (!any)
+    return 0.0f;
+  const float phi = (float)cnt * kEncCntToRad;
+  const float c1 = cosf(phi), s1 = sinf(phi);
+  const float c2 = c1 * c1 - s1 * s1, s2 = 2.0f * s1 * c1;
+  const float c3 = c2 * c1 - s2 * s1, s3 = s2 * c1 + c2 * s1;
+  return c[0] * c1 + c[1] * s1 + c[2] * c2 + c[3] * s2 + c[4] * c3 + c[5] * s3;
+}
+// Corrected electrical angle of a count, [0, 2pi): offset + eccentricity.
+static float enc_elec_rad(int cnt) {
+  float e = kEncToElec * (float)cnt * kEncCntToRad + g_enc_ofs.load(std::memory_order_relaxed) + enc_ecc_rad(cnt);
+  return e - kTwoPi * floorf(e / kTwoPi);
+}
 
 // Position mode (HALL_POS): P(D) on the encoder accumulator (rotor degrees)
 // cascading a speed setpoint into the existing speed PI. Gains host-tuned
@@ -1016,8 +1042,14 @@ IRAM_ATTR void foc_task_fn(void *) {
     static float enc_rpm_f = 0.0f; // filtered rotor mech rpm
     float enc_theta_e = 0.0f;
     if (g_encoder) {
-      enc_theta_e = kEncToElec * (float)g_encoder->get_count() * kEncCntToRad +
-                    g_enc_ofs.load(std::memory_order_relaxed);
+      const int cnt = g_encoder->get_count();
+      static int ecc_cnt = -1;
+      static float ecc_e = 0.0f; // eccentricity, recomputed when the count moves (no per-tick trig)
+      if (cnt != ecc_cnt) {
+        ecc_cnt = cnt;
+        ecc_e = enc_ecc_rad(cnt);
+      }
+      enc_theta_e = kEncToElec * (float)cnt * kEncCntToRad + g_enc_ofs.load(std::memory_order_relaxed) + ecc_e;
       enc_theta_e -= kTwoPi * floorf(enc_theta_e / kTwoPi);
       const float erpm = g_encoder->get_rpm() / kEncGear;
       enc_rpm_f += (erpm - enc_rpm_f) * std::min(1.0f, dt / kEncRpmTau);
@@ -2544,6 +2576,8 @@ extern "C" void app_main(void) {
     g_enc_ofs.store(g_axis.enc_ofs_rad);
     g_enc_cal.store(true);
   }
+  for (int k = 0; k < 6; k++)
+    g_enc_ecc[k].store(g_axis.enc_ecc_deg[k] * (3.14159265f / 180.0f));
   if (g_axis.hall_calibrated()) {
     g_hall_drive.set_centers_deg(g_axis.hall_deg.data());
   }
@@ -3056,7 +3090,7 @@ extern "C" void app_main(void) {
       "#        hrun <A> <rpm> [ramp] | sine <A> <rpm_amp> <period_s> | hiq <A>\n"
       "#        hv <rpm> [A] (nudge setpoint, 100 rpm cap) | wd <ms> (console heartbeat, 0 off)\n"
       "#        hofs <deg> | hs | hset <s0..s5 deg> | enc   SPIN: run [<A> <rpm> <ramp_s>] | stop\n"
-      "#  ENC:  ecal [<A>] | eofs <deg> | erun <A> <rpm> [ramp] | eiq <A>\n"
+      "#  ENC:  ecal [<A>] | eofs <deg> | ecc [c1 s1 c2 s2 c3 s3] | erun <A> <rpm> [ramp] | eiq <A>\n"
       "#        epos <deg> [maxrpm] [A] | pg <kp> [kd] | rl [V] [ms] | cap ... | capdump\n"
       "#        hscan <Vh> [Id] | hrot <Vh> [ms] [4|8] | smed <0|1|2> | hrej [A] | hrt [Vh [ns_re ns_im off]] | hrtg kp ki lpfP [drive] [lpfN] [emax_deg] | hseed enc|pol|none | hpol [Vp] [bias] [ms] [blocks] [metric] [psi] | hrtm ktj bj l3 [coul] [i0] [stic] | hrtk ca cb | hrtz ge_deg [tau_ms] | hrtb per_ms wid_ms settle_ms [boost] [cout] [wmax] | hrtn kr ki br bi | cff cog [coul] | xsl kp kd ki [rate] [tau_ms] [emax] [eback] | hrtc c_abs c_q2 c_d [c_q] | hid <A> | hfi [Vh [Id [track]]] | hfig <kp> <ki> [lag] [sign] [half] | dtc <V> [band]\n"
       "#  g <kp> <ki> | sg <kp> <ki> | mp/og ... | f | e 1\n"
@@ -3849,8 +3883,7 @@ extern "C" void app_main(void) {
         const HpolResult r = g_hpol_res;
         float ee = 0.0f, err = 0.0f;
         if (g_encoder) {
-          ee = kEncToElec * (float)g_encoder->get_count() * kEncCntToRad + g_enc_ofs.load();
-          ee -= kTwoPi * floorf(ee / kTwoPi);
+          ee = enc_elec_rad(g_encoder->get_count());
           err = remainderf(g_hrt_theta.load() - ee, kTwoPi) * 57.29578f;
         }
         fmt::print("#hpol flip={} margin={:+.3f}% snr={:.1f} Y={:+.3f}% K={:+.3f}% k={:.3f}%@{:.1f}deg sel={} I1={:.3f} A "
@@ -3882,8 +3915,7 @@ extern "C" void app_main(void) {
         const float pr = g_hrt_pr.load(), pi = g_hrt_pi.load(), nr2 = g_hrt_nr.load(), ni2 = g_hrt_ni.load();
         float ee = 0.0f;
         if (g_encoder) {
-          ee = kEncToElec * (float)g_encoder->get_count() * kEncCntToRad + g_enc_ofs.load();
-          ee -= kTwoPi * floorf(ee / kTwoPi);
+          ee = enc_elec_rad(g_encoder->get_count());
         }
         fmt::print("#hrt vh={:.3f} P={:.4f},{:.4f} N={:.4f},{:.4f} meas={:.1f} hat={:.1f} enc={:.1f} deg w={:.1f} rad/s drive={} "
                    "rpm={:.1f} guard={:.0f} last_trip_err={:.1f} errmax={:.1f} zgated={}/{}\n",
@@ -3991,7 +4023,8 @@ extern "C" void app_main(void) {
             vTaskDelay(pdMS_TO_TICKS(350));
             g_theta.store(base * kDeg2Rad);
             vTaskDelay(pdMS_TO_TICKS(650));
-            const float enc_e = kEncToElec * (float)g_encoder->get_count() * kEncCntToRad;
+            const int cnt = g_encoder->get_count();
+            const float enc_e = kEncToElec * (float)cnt * kEncCntToRad + enc_ecc_rad(cnt); // rotor frame
             ss += sinf(base * kDeg2Rad - enc_e);
             cs += cosf(base * kDeg2Rad - enc_e);
           }
@@ -4019,6 +4052,24 @@ extern "C" void app_main(void) {
       if (axiscfg::save_enc_ofs(ofs, logger))
         g_axis.enc_ofs_rad = ofs;
       fmt::print("#enc ofs {:.2f} deg — erun/eiq unlocked, saved\n", ofs * 180.0f / 3.14159265f);
+    } else if (strncmp(line, "ecc", 3) == 0 && (line[3] == ' ' || line[3] == '\0')) {
+      // ecc [c1 s1 c2 s2 c3 s3] — encoder eccentricity (see g_enc_ecc), deg elec, saved; 'ecc 0' = off
+      std::array<float, 6> c{};
+      const int got = sscanf(line, "ecc %f %f %f %f %f %f", &c[0], &c[1], &c[2], &c[3], &c[4], &c[5]);
+      if (got == 6 || (got == 1 && c[0] == 0.0f)) {
+        for (int k = 0; k < 6; k++) g_enc_ecc[k].store(c[k] * (3.14159265f / 180.0f));
+        if (axiscfg::save_enc_ecc(c, logger))
+          g_axis.enc_ecc_deg = c;
+      } else if (got > 0) {
+        fmt::print("! ecc needs 6 coefficients (or 0 = off)\n");
+      }
+      float peak = 0.0f;
+      for (int i = 0; i < 360; i++)
+        peak = std::max(peak, fabsf(enc_ecc_rad((int)(i * 16384 / 360))));
+      fmt::print("#ecc on={} c1={:+.2f} s1={:+.2f} c2={:+.2f} s2={:+.2f} c3={:+.2f} s3={:+.2f} deg elec, peak {:.1f}\n",
+                 peak > 0.0f ? 1 : 0, g_enc_ecc[0].load() * 57.29578f, g_enc_ecc[1].load() * 57.29578f,
+                 g_enc_ecc[2].load() * 57.29578f, g_enc_ecc[3].load() * 57.29578f, g_enc_ecc[4].load() * 57.29578f,
+                 g_enc_ecc[5].load() * 57.29578f, peak * 57.29578f);
     } else if (strncmp(line, "enc p", 5) == 0) {
       // enc pu | enc pd — bias the encoder MISO line (GPIO35) with the weak
       // internal pull, then read `enc` again. A floating DO follows the pull
@@ -4043,8 +4094,7 @@ extern "C" void app_main(void) {
                                                                                      : "TOO_WEAK";
         bool lost =
             g_encoder->get_tracking_status() == espp::PaceRacerBoard::Encoder::TrackingStatus::LOST;
-        float the = kEncToElec * (float)g_encoder->get_count() * kEncCntToRad + g_enc_ofs.load();
-        the -= kTwoPi * floorf(the / kTwoPi);
+        const float the = enc_elec_rad(g_encoder->get_count());
         // rpm is the 50 ms-filtered rotor rpm the speed loop uses; the BSP's raw
         // get_rpm() is a 1 ms count difference and too noisy to read by eye.
         fmt::print("#enc cnt={} mech={:.2f}deg acc={:.1f}deg rpm={:.2f} field={} track={} btn={} "

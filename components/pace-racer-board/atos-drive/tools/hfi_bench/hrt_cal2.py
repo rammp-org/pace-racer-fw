@@ -1,6 +1,7 @@
 # hrt_cal2.py [--fix enc_profile.npz] [--cal ns_re,ns_im,off] scan.json...  -> 'ns_re ns_im off' + angle errors
 # Truth = encoder elec (mean of before/after reads), optionally corrected by the encoder error model
 # E(mech) = sum c_k cos(k phi) + s_k sin(k phi) (deg elec, rotor - enc) from enc_profile_fit.py; phi = acc mod 360.
+# Leave --fix off when the scan ran with the firmware correction on ('ecc' on=1): 'enc' elec is already corrected.
 import json, sys, numpy as np
 args=sys.argv[1:]; fix=None; cal=None
 if '--fix' in args: i=args.index('--fix'); fix=np.load(args[i+1]); del args[i:i+2]
