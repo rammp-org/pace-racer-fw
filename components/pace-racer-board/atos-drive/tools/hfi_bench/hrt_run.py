@@ -12,15 +12,27 @@ def cmd(c,wt=0.3):
     sp.write((c+'\n').encode()); t=time.time(); b=b''
     while time.time()-t<wt: b+=sp.read(8192)
     return b.decode(errors='replace')
+import atexit
+def _safe():
+    try:
+        if sp.is_open: sp.write(b'stop\nhrt 0\n'); time.sleep(0.3)
+    except Exception: pass
+atexit.register(_safe)
 cmd('sq 1',0.2); acc0=None; t_arm=None
-if 'on=1' in cmd('ecc',0.3): FIX=''; print('> firmware ecc on: logged encoder is already corrected',flush=True)
+r=cmd('ecc',0.3); t9=time.time()
+while '#ecc' not in r and time.time()-t9<1.5: r+=sp.read(4096).decode(errors='replace')
+if 'on=1' in r: FIX=''; print('> firmware ecc on: logged encoder is already corrected',flush=True)
 for c in cmds:
     wt=0.3
     if '@' in c: c,wt=c.rsplit('@',1); wt=float(wt)
     if c=='CHECKSEED':
         hrtcmd=[x for x in cmds if x.startswith('hrt ')][-1].split('@')[0]; ok=False
         for tr in range(5):
-            r=cmd('hrt',0.4); m=re.search(r'hat=([\d.]+) enc=([\d.]+)',r); dd=abs((float(m.group(1))-float(m.group(2))+180)%360-180)
+            r=cmd('hrt',0.4); t9=time.time()
+            while not re.search(r'hat=([\d.]+) enc=([\d.]+)',r) and time.time()-t9<2: r+=sp.read(4096).decode(errors='replace')
+            m=re.search(r'hat=([\d.]+) enc=([\d.]+)',r)
+            if not m: cmd('stop',0.5); cmd('hrt 0',0.3); sp.close(); sys.exit('no hrt reply: stopped')
+            dd=abs((float(m.group(1))-float(m.group(2))+180)%360-180)
             print('> CHECKSEED try %d hat-enc %.1f deg'%(tr,dd),flush=True)
             if dd<=30: ok=True; break
             cmd('hrt 0',0.3); cmd(hrtcmd,2.0)
@@ -29,8 +41,10 @@ for c in cmds:
     if c=='ARM':
         r=cmd(f'enc\ncap {every} {n} {CAPMODE}',wt)
         t9=time.time()
-        while 'acc=' not in r and time.time()-t9<1.0: r+=sp.read(4096).decode(errors='replace')
-        acc0=float(re.search(r'acc=(-?[\d.]+)',r).group(1)); t_arm=time.time(); print('> ARM acc0 %.2f'%acc0,flush=True); continue
+        while 'acc=' not in r and time.time()-t9<3.0: r+=sp.read(4096).decode(errors='replace')
+        m=re.search(r'acc=(-?[\d.]+)',r)
+        if not m: cmd('stop',0.5); cmd('hrt 0',0.3); sp.close(); sys.exit('no enc reply at ARM: stopped')
+        acc0=float(m.group(1)); t_arm=time.time(); print('> ARM acc0 %.2f'%acc0,flush=True); continue
     r=[l for l in cmd(c,wt).splitlines() if l.startswith(('#','!'))]
     print('>',c,'|',(r or [''])[-1][:140],flush=True)
 if t_arm: time.sleep(max(0,t_arm+every*n/(20000*(3 if CAPMODE==8 else 1))+0.2-time.time()))
