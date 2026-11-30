@@ -553,10 +553,11 @@ inline float shaft_rpm() {
 std::atomic<uint16_t> g_drv_status{0};    // last DRV8353 fault poll, raw
 std::atomic<bool> g_ev_soft_trip{false};  // guard events for the supervisor, edge-triggered
 std::atomic<bool> g_ev_hall_fault{false}; // hall inputs illegal while driving on them
-std::atomic<bool> g_ev_stall{false};      // no motion at the torque cap for 0.5 s
+std::atomic<bool> g_ev_stall{false};      // no motion near the torque cap for 2 s
 // Detector budgets, FOC ticks at 20 kHz.
 static constexpr int kHallIllegalTicks = 1000; // 50 ms of 000/111
-static constexpr int kStallTicks = 10000;      // 0.5 s at the cap with no motion
+static constexpr int kStallTicks = 40000;      // 2 s near the cap with no motion
+static constexpr float kStallIntegFrac = 0.8f; // "near the cap": speed integrator past this share of it
 static constexpr float kStallMinSetRpm = 10.0f; // below this a stopped rotor is the plan
 // Speed-loop rest hold (rest_hold.hpp, D43): anchor once no hall step has come
 // for this long, and pull back this many rpm per step beyond the deadband.
@@ -1010,9 +1011,9 @@ IRAM_ATTR void foc_task_fn(void *) {
       //   HALL:  an illegal input state (000/111) for 50 ms. A legal-but-wrong
       //          state from one bad line is caught by the stall guard instead.
       //   STALL: speed or position sub-mode asking for motion, the speed
-      //          integrator past half the cap (pushing hard, and smooth
+      //          integrator past kStallIntegFrac of the cap (pushing hard, and smooth
       //          unlike iq, which chatters 6..10 A at a stalled sector edge),
-      //          and no net hall progress over 0.5 s (a hand-held wheel
+      //          and no net hall progress over 2 s (a hand-held wheel
       //          bounces +/-1 step). A blocked wheel, or halls that stopped
       //          reporting. Torque sub-mode is exempt: pushing on a wall at a
       //          commanded torque is legitimate.
@@ -1022,7 +1023,7 @@ IRAM_ATTR void foc_task_fn(void *) {
         hall_illegal_ticks = (hs == 0 || hs == 7) ? hall_illegal_ticks + 1 : 0;
         const int steps_now = g_hall_poller.steps();
         const bool wants_motion = sub != HALL_TORQUE && std::fabs(h_set) > kStallMinSetRpm;
-        const bool pushing = amps > 0.0f && std::fabs(h_integ) >= 0.5f * amps;
+        const bool pushing = amps > 0.0f && std::fabs(h_integ) >= kStallIntegFrac * amps;
         bool stalled = false;
         if (wants_motion && pushing) {
           if (stall_ticks == 0)
