@@ -16,6 +16,13 @@
 // to the supervisor and returns; every control decision is the supervisor's, on
 // its own tick. The publish task uses the absolute-deadline pattern from the
 // telemetry experiment so 50 Hz means 50 Hz, not 50 Hz minus publish time.
+//
+// Rebuild on silence (D47, link_watch.hpp): with a lease and the participant up
+// but no MotorCommand for a few seconds, and the drive already stopped, the
+// link task tears the participant down, keeps it down long enough for the
+// MIB's lease on this board to run out, and brings it back on the current
+// lease. That is the backstop for a MIB that rebooted with the same GUID while
+// this board still held its old proxies (it then drops every new command).
 
 #include <atomic>
 #include <chrono>
@@ -26,11 +33,15 @@
 #include <string>
 #include <thread>
 
+#include <esp_heap_caps.h>
+
+#include "link_watch.hpp"
 #include "logger.hpp"
 #include "pace-racer-board.hpp"
 #include "rtps_interface.hpp"
 #include "rtps_participant.hpp"
 #include "rtps_pubsub.hpp"
+#include "rtps/entities/Domain.hpp" // sizeof(rtps::Domain): the participant's largest single allocation
 #include "task.hpp"
 
 namespace atoslink {
@@ -39,11 +50,19 @@ using CommandFn = std::function<void(const rammp::MotorCommand &)>;
 using TuningFn = std::function<void(const rammp::MotorTuning &)>;
 using StateFn = std::function<rammp::MotorState()>;
 
+/// What the rebuild backstop needs to know about the drive (linkwatch::drive_stopped).
+struct Drive {
+  rammp::BoardState state{rammp::BoardState::ARMED};
+  bool console_drive{false}; ///< a console command is driving the bridge
+};
+using DriveFn = std::function<Drive()>;
+
 struct Config {
   rammp::AxisId axis{rammp::AxisId::UNASSIGNED};
   CommandFn on_command;    ///< called on the RTPS receive thread; must be quick
   TuningFn on_tuning;      ///< same thread, same rule
   StateFn state_fn;        ///< sampled on the link task at publish time
+  DriveFn drive_fn;        ///< sampled on the link task; unset = never rebuild on silence
   std::string hostname{"pace-racer"};
   uint32_t publish_hz{20};
 };
@@ -57,7 +76,13 @@ struct Counters {
   std::atomic<uint32_t> restarts{0};   ///< participant (re)starts
   std::atomic<uint32_t> cmd_matched{0}; ///< remote writer found for our command reader
   std::atomic<uint32_t> state_matched{0}; ///< remote reader found for our state writer
+  std::atomic<uint32_t> rebuilds{0};   ///< participant rebuilt because commands stopped (D47)
 };
+
+/// Heap floor for a rebuild on silence: below this much free internal heap
+/// (with the participant up; the board idles near 34 KB, D46) something else is
+/// eating the heap, or rebuilds are leaking, and the backstop waits.
+inline constexpr size_t kRebuildMinFreeBytes = 16 * 1024;
 
 class Link {
 public:
@@ -136,16 +161,48 @@ public:
 private:
   bool tick(std::mutex &m, std::condition_variable &cv) {
     static auto next = std::chrono::steady_clock::now();
+    const auto now_ms = [] {
+      return (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+    };
 
     if (ip_changed_.exchange(false, std::memory_order_acq_rel)) {
       tear_down();
-      const std::string ip = this->ip();
-      if (!suspended_.load() && !ip.empty() && cfg_.axis != rammp::AxisId::UNASSIGNED) {
-        bring_up(ip);
-      }
+      want_up_ = true;
       torn_down_.store(suspended_.load() && !participant_);
       next = std::chrono::steady_clock::now();
     }
+    // Bring the participant up on the current lease, unless a rebuild's hold
+    // is still running or the heap could not take it (a failed new aborts).
+    if (retry_pending_ && now_ms() - retry_from_ms_ >= 5000)
+      retry_pending_ = false;
+    if (want_up_ && !watch_.holding_down(now_ms()) && !retry_pending_) {
+      const std::string ip = this->ip();
+      if (suspended_.load() || ip.empty() || cfg_.axis == rammp::AxisId::UNASSIGNED) {
+        want_up_ = false;
+        retry_pending_ = false;
+      } else if (heap_fits_participant()) {
+        want_up_ = false;
+        heap_wait_logged_ = false;
+        if (!bring_up(ip)) {
+          // Try again in a while: after a rebuild there is no old participant
+          // to fall back on.
+          want_up_ = true;
+          retry_pending_ = true;
+          retry_from_ms_ = now_ms();
+        }
+        next = std::chrono::steady_clock::now();
+      } else if (!heap_wait_logged_) {
+        heap_wait_logged_ = true;
+        logger_->warn("atos: RTPS stays down until the heap can hold it (free {} largest {}; "
+                      "needs free {} + 4096 and a {} B block)",
+                      heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), participant_bytes_,
+                      sizeof(rtps::Domain) + 256);
+      }
+    }
+    watch_silence(now_ms());
 
     if (publisher_ && cfg_.state_fn) {
       if (publisher_->publish(cfg_.state_fn())) {
@@ -168,7 +225,57 @@ private:
     return false;
   }
 
-  void bring_up(const std::string &ip) {
+  /// The rebuild backstop (D47): one step per tick; on REBUILD, tear down and
+  /// let the bring-up above wait out the hold.
+  void watch_silence(uint32_t now) {
+    const Drive drive = cfg_.drive_fn ? cfg_.drive_fn() : Drive{};
+    const uint32_t silent = watch_.silence_ms(now);
+    const auto d = watch_.step(linkwatch::Input{
+        .now_ms = now,
+        .rx = counters_.rx.load(std::memory_order_relaxed),
+        .up = participant_ != nullptr,
+        .state = drive.state,
+        .console_drive = drive.console_drive,
+        .heap_ok = heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= kRebuildMinFreeBytes,
+    });
+    if (d != last_decision_) {
+      if (d == linkwatch::Decision::HELD_DRIVE)
+        logger_->warn("atos: no MotorCommand for {:.1f} s; rebuild waits, the drive is not "
+                      "stopped (state {}, console {})",
+                      silent / 1000.0f, (int)drive.state, drive.console_drive);
+      else if (d == linkwatch::Decision::HELD_HEAP)
+        logger_->warn("atos: no MotorCommand for {:.1f} s; rebuild waits for heap (free {} < {})",
+                      silent / 1000.0f, heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                      kRebuildMinFreeBytes);
+      last_decision_ = d;
+    }
+    if (d != linkwatch::Decision::REBUILD)
+      return;
+    const size_t before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    tear_down();
+    const size_t after = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    // Task stacks freed by the idle task later are not in this yet: an
+    // undercount, so the bring-up check below can only be too lenient.
+    if (after > before)
+      participant_bytes_ = after - before;
+    want_up_ = true;
+    counters_.rebuilds.fetch_add(1, std::memory_order_relaxed);
+    logger_->warn("atos: no MotorCommand for {:.1f} s (state {}); RTPS rebuild #{}, down {} s | "
+                  "freed {} B, heap free {} largest {}",
+                  silent / 1000.0f, (int)drive.state, watch_.rebuilds(),
+                  watch_.policy().down_ms / 1000, (long)after - (long)before, after,
+                  heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+  }
+
+  /// The participant's biggest single allocation is the Domain (28,752 B on
+  /// this build, D46); the whole participant took participant_bytes_ the last
+  /// time it was torn down (0 = not measured yet, only the Domain is checked).
+  bool heap_fits_participant() const {
+    return heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) >= sizeof(rtps::Domain) + 256 &&
+           heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= participant_bytes_ + 4096;
+  }
+
+  bool bring_up(const std::string &ip) {
     espp::RtpsParticipant::Config pcfg;
     pcfg.interface_address = ip;
     pcfg.on_publisher_matched = [this]() {
@@ -182,7 +289,7 @@ private:
     if (!participant_->start()) {
       logger_->error("atos: participant start failed on {}", ip);
       participant_.reset();
-      return;
+      return false;
     }
     const auto &axis = rammp::axis(cfg_.axis);
     publisher_ = std::make_unique<espp::Publisher<rammp::MotorState>>(
@@ -216,11 +323,12 @@ private:
     if (!publisher_->is_valid() || !subscriber_->is_valid() || !tuning_sub_->is_valid()) {
       logger_->error("atos: endpoint registration failed");
       tear_down();
-      return;
+      return false;
     }
     counters_.restarts.fetch_add(1, std::memory_order_relaxed);
     logger_->info("atos: up on {} as {} (cmd '{}', state '{}', tuning '{}')", ip, axis.segment,
                   axis.command.name, axis.state.name, axis.tuning.name);
+    return true;
   }
 
   void tear_down() {
@@ -241,6 +349,14 @@ private:
   std::atomic<bool> ip_changed_{false};
   std::atomic<bool> suspended_{false};  ///< suspend() until resume(): no participant
   std::atomic<bool> torn_down_{false};  ///< the link task has acted on suspend()
+  // Link task only.
+  bool want_up_{false};                 ///< bring the participant up when the hold and the heap allow
+  bool heap_wait_logged_{false};
+  size_t participant_bytes_{0};         ///< heap the last teardown freed
+  bool retry_pending_{false};           ///< a bring-up failed: wait 5 s before the next
+  uint32_t retry_from_ms_{0};
+  linkwatch::Watch watch_;
+  linkwatch::Decision last_decision_{linkwatch::Decision::WAIT};
   std::unique_ptr<espp::RtpsParticipant> participant_;
   std::unique_ptr<espp::Publisher<rammp::MotorState>> publisher_;
   std::unique_ptr<espp::Subscriber<rammp::MotorCommand>> subscriber_;

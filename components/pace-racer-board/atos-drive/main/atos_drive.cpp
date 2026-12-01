@@ -1623,6 +1623,15 @@ extern "C" void app_main(void) {
       .on_command = [](const rammp::MotorCommand &c) { g_sup->on_command(c); },
       .on_tuning = [](const rammp::MotorTuning &t) { g_sup->on_tuning(t); },
       .state_fn = []() { return g_sup->state(); },
+      // Rebuild-on-silence gate (D47): the supervisor's state, and whether a
+      // console command is driving a board the supervisor has coasting.
+      .drive_fn =
+          []() {
+            const auto st = g_sup->state();
+            return atoslink::Drive{.state = st.state,
+                                   .console_drive = st.mode == rammp::ControlMode::COAST &&
+                                                    g_mode.load() != HOLD};
+          },
       .hostname = std::string("pace-racer-") + axiscfg::axis_name(g_axis.axis_id),
       .publish_hz = motor::kStateHz,
   });
@@ -1918,13 +1927,15 @@ extern "C" void app_main(void) {
                 []() {
                   return fmt::format(
                       "\"axis\":{},\"axis_name\":\"{}\",\"fb\":\"{}\",\"hall_cal\":{},"
-                      "\"enc_cal\":{},\"motor\":\"{}\",\"api\":{},\"rtps_restarts\":{}",
+                      "\"enc_cal\":{},\"motor\":\"{}\",\"api\":{},\"rtps_restarts\":{},"
+                      "\"rtps_rebuilds\":{}",
                       (int)g_axis.axis_id, axiscfg::axis_name(g_axis.axis_id),
                       axiscfg::feedback_name(g_axis.feedback),
                       g_axis.hall_calibrated() ? "true" : "false",
                       g_axis.enc_calibrated() ? "true" : "false", motor::kName,
                       RAMMP_MOTOR_API_VERSION,
-                      g_link ? g_link->counters().restarts.load(std::memory_order_relaxed) : 0u);
+                      g_link ? g_link->counters().restarts.load(std::memory_order_relaxed) : 0u,
+                      g_link ? g_link->counters().rebuilds.load(std::memory_order_relaxed) : 0u);
                 },
             .ip_fn = []() { return g_link ? g_link->ip() : std::string{}; },
         },
@@ -2143,12 +2154,14 @@ extern "C" void app_main(void) {
       // Link and state-machine status in one line.
       const auto st = g_sup->state();
       const auto &c = g_link->counters();
-      fmt::print("#atos link={} ip={} rx={} tx={}/{} overrun={} matched cmd={} state={} | "
+      fmt::print("#atos link={} ip={} rx={} tx={}/{} overrun={} matched cmd={} state={} "
+                 "restarts={} rebuilds={} | "
                  "state={} mode={} fault={} cmd_age={}ms seq={} ack={} | pos={:.3f} rad vel={:.3f} "
                  "rad/s tq={:.2f} Nm lim tq={:.1f} vel={:.1f} acc={:.1f} | tune rx={} ack={} "
                  "kp={:.3g} ki={:.3g} pll={:.1f} | heap free={} min={} largest={}\n",
                  g_link->up() ? "up" : "down", g_link->ip(), c.rx.load(), c.tx_ok.load(),
                  c.tx_fail.load(), c.overrun.load(), c.cmd_matched.load(), c.state_matched.load(),
+                 c.restarts.load(), c.rebuilds.load(),
                  (int)st.state, (int)st.mode, (int)st.fault_code, st.cmd_age_ms, st.last_cmd_seq,
                  st.clear_fault_ack, st.position, st.velocity, st.torque_est, st.torque_limit_eff,
                  st.vel_limit_eff, st.accel_limit_eff, c.rx_tune.load(), st.tuning_ack, st.speed_kp,

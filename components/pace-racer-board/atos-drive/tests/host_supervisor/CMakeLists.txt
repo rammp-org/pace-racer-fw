@@ -3,7 +3,8 @@ project(atos_drive_host_supervisor CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # The supervisor, the FOC math helpers and the soft-trip rule, natively, once
-# per motor profile; the rest hold once (it is the same on every profile).
+# per motor profile; the rest hold and the RTPS rebuild backstop once (they are
+# the same on every profile).
 # Header-only on both sides: no espp, no IDF, esp_timer is a stub clock.
 #   cmake -S . -B build && cmake --build build && ctest --test-dir build
 set(MAIN "${CMAKE_CURRENT_SOURCE_DIR}/../../main")
@@ -35,3 +36,9 @@ endforeach()
 add_executable(test_rest_hold test_rest_hold.cpp)
 target_include_directories(test_rest_hold PRIVATE ${MAIN})
 add_test(NAME rest_hold COMMAND test_rest_hold)
+
+add_executable(test_link_watch test_link_watch.cpp)
+target_include_directories(test_link_watch PRIVATE ${MAIN}
+  ${RAMMP}/rammp_rtps_interface/include ${RAMMP}/rammp_rtps_messages/include
+  ${RAMMP}/rammp_rtps_actions/include ${RAMMP}/rammp_rtps_services/include)
+add_test(NAME link_watch COMMAND test_link_watch)
