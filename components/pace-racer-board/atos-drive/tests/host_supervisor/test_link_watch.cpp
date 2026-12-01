@@ -195,7 +195,7 @@ int main() {
     s.run_ms(1000, true);
     s.up = false;
     for (int i = 0; i < 3000; i++) { // 60 s down, Link-style: stays down
-      s.last = s.w.step(Input{s.now, s.rx, false, s.state, false, true});
+      s.last = s.w.step(Input{s.now, s.rx, s.up, s.state, false, true});
       s.now += 20;
     }
     CHECK(s.n == 0);
