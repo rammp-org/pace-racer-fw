@@ -116,6 +116,13 @@ CONFIG_RTPS_ENABLE_RPC=n
 # per participant; 'atos' prints the bytes that stay unused.
 CONFIG_RTPS_SPDP_WRITER_STACKSIZE=6144
 
+# The other RTPS tasks (D50). CONFIG_RTPS_THREAD_POOL_READER_STACKSIZE sizes
+# both the receive workers and the reactor; it stays at espp's 8192 B for the
+# workers, which run the reader callbacks. The reactor, which only select()s,
+# gets 4096 B through the participant's Config::tasks (atos_link.hpp). The
+# per-datagram receive buffer (8 KB in espp, no Kconfig) is cut to 1472 B by
+# cmake/espp_rtps_receive_buffer.cmake. 'atos' prints each task's unused stack.
+
 # Task watchdog that reboots (D48). The default only prints, from an ISR
 # straight to UART0, which a sealed wheel has no cable on: a task that starves
 # an idle task for good (as the espp/rtps 1.3.3 spin did, #22) left the wheel

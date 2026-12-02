@@ -2156,6 +2156,10 @@ extern "C" void app_main(void) {
                  std::isnan(g_axis.pll_hz) ? "" : fmt::format(" pll={:.1f}", g_axis.pll_hz));
     } else if (strcmp(line, "atos") == 0) {
       // Link and state-machine status in one line.
+      const auto stack_unused = [](const char *task) {
+        TaskHandle_t t = xTaskGetHandle(task);
+        return t ? (int)uxTaskGetStackHighWaterMark(t) : -1;
+      };
       const auto st = g_sup->state();
       const auto &c = g_link->counters();
       fmt::print("#atos link={} ip={} rx={} tx={}/{} overrun={} matched cmd={} state={} "
@@ -2163,22 +2167,23 @@ extern "C" void app_main(void) {
                  "state={} mode={} fault={} cmd_age={}ms seq={} ack={} | pos={:.3f} rad vel={:.3f} "
                  "rad/s tq={:.2f} Nm lim tq={:.1f} vel={:.1f} acc={:.1f} | tune rx={} ack={} "
                  "kp={:.3g} ki={:.3g} pll={:.1f} | heap free={} min={} largest={} | "
-                 "rtps_protocol stack unused={} | {}\n",
+                 "stack unused rtps_protocol={} rtps_reactor={} rtps_worker_0={} "
+                 "rtps_worker_1={} rtps_job_retry={} netwd={} | {}\n",
                  g_link->up() ? "up" : "down", g_link->ip(), c.rx.load(), c.tx_ok.load(),
                  c.tx_fail.load(), c.overrun.load(), c.cmd_matched.load(), c.state_matched.load(),
-                 c.restarts.load(), c.rebuilds.load(),
-                 (int)st.state, (int)st.mode, (int)st.fault_code, st.cmd_age_ms, st.last_cmd_seq,
-                 st.clear_fault_ack, st.position, st.velocity, st.torque_est, st.torque_limit_eff,
-                 st.vel_limit_eff, st.accel_limit_eff, c.rx_tune.load(), st.tuning_ack, st.speed_kp,
-                 st.speed_ki, st.hall_pll_hz, heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 c.restarts.load(), c.rebuilds.load(), (int)st.state, (int)st.mode,
+                 (int)st.fault_code, st.cmd_age_ms, st.last_cmd_seq, st.clear_fault_ack,
+                 st.position, st.velocity, st.torque_est, st.torque_limit_eff, st.vel_limit_eff,
+                 st.accel_limit_eff, c.rx_tune.load(), st.tuning_ack, st.speed_kp, st.speed_ki,
+                 st.hall_pll_hz, heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
                  heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
-                 // Bytes of the protocol task's stack never touched (D49); -1 while
-                 // the participant is down.
-                 [] {
-                   TaskHandle_t t = xTaskGetHandle("rtps_protocol");
-                   return t ? (int)uxTaskGetStackHighWaterMark(t) : -1;
-                 }(),
+                 // Bytes of each task's stack never touched since it started (D49,
+                 // D50); -1 while the task does not exist (RTPS tasks: participant
+                 // down).
+                 stack_unused("rtps_protocol"), stack_unused("rtps_reactor"),
+                 stack_unused("rtps_worker_0"), stack_unused("rtps_worker_1"),
+                 stack_unused("rtps_job_retry"), stack_unused("netwd"),
                  g_link->monitor() ? g_link->monitor()->status() : std::string("netwd off"));
     } else if (strcmp(line, "bootlog") == 0) {
       // Replay the boot-time DRV fault checks. The first line with a nonzero

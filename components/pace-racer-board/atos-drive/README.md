@@ -15,6 +15,7 @@ encoder commutation, guards and console are the parent's. Added:
 | `main/link_watch.hpp` | when to rebuild the participant because MotorCommands stopped (D47) |
 | `main/net_watch.hpp` | when the board's own network is dead: receive silence, a stalled tcpip thread or link task (D48) |
 | `main/net_monitor.hpp` | the network watchdog's task: counts received frames, probes, restarts the driver or reboots, leaves a breadcrumb (D48) |
+| `cmake/espp_rtps_receive_buffer.cmake` | builds espp/rtps with a 1472 B per-datagram receive buffer instead of 8 KB (D50) |
 | `main/drive_supervisor.hpp` | the state machine, watchdog, limits, and the MotorCommand -> FOC mapping |
 | `main/hall_drive.hpp` | hall commutation; the speed for the loop comes from a 5 Hz tracking loop on the step count |
 | `main/atos_drive.cpp` | the parent app plus hooks, the supervisor task, feedback guards, and the ATOS console commands |
@@ -121,6 +122,14 @@ MIB that is simply off costs one rebuild a minute or so. Each rebuild logs one
 `rebuilds=` in `atos` and `rtps_rebuilds` in the ethernet info and the PACE?
 reply. It holds off while free internal heap is under 16 KB, and a bring-up
 waits until the heap has a block for the 28.7 KB `rtps::Domain`.
+
+espp/rtps receives every datagram into a buffer it allocates per receive.
+espp sizes it at 8 KB; `cmake/espp_rtps_receive_buffer.cmake` cuts it to
+1472 B, the most one Ethernet frame can carry, since lwIP here does not
+reassemble fragments. The participant's reactor task runs on a 4096 B stack
+instead of espp's 8192 B. Both give heap back for the watchdog below (D50).
+`atos` prints how much of each RTPS task's stack, and `netwd`'s, was never
+used (`stack unused ...`).
 
 Below RTPS, a network watchdog (D48, `main/net_watch.hpp`, its own `netwd`
 task) watches the board's own network. With link up and a lease, 4 s without
@@ -265,7 +274,7 @@ loop is tracking, 0 outside a speed loop. Verified on drive_left: `hv 20` at
 - Two boards on one network; induced VDS/thermal/sampler faults; any load.
 - The hub motor: quadrature encoder source (PCNT) with hall-edge sync, R/L
   measurement, current-loop retune. `ATOS_MOTOR=hub20` only swaps constants.
-- `fw_version` is a constant in `motor_params.hpp` (0.2.0 with the tuning topic, 0.3.0 with true-zero gains, 0.3.2 with the hub20 15 A boot cap and halved speed Kp, 0.4.0 with the hub20 30 A peak budget, VDS 0.20 V and 50 Hz MotorState, 0.4.1 with the hub20 150 rpm/s accel ceiling and 2 A/ms iq slew, 0.4.2 with the hub20 1 ms soft trip, 0.4.3 with hub20 VDS 0.30 V, 0.4.4 with the rest-hold settle/pull-back fix and the railed fast trip, 0.4.5 with the hub20 per-wheel speed gains, 2 Hz hall tracking and 22 V current loop (D44, 0.4.6 with the sampler ISR at interrupt priority 2 and in IRAM, atomic duty writes and the USB stdout drain), 0.4.7 with the flatbot hall PLL at 3 Hz, 0.4.8 with espp/rtps 1.4 and RTPS peers limited to espp boards, 0.4.9 with one hub20 hall speed tune for both drive wheels, Kp 0.7 / Ki 0.6 (D45), 0.4.10 with every espp component on 1.4.3, RTPS sized back into the wheel's heap, the reset reason in the ethernet info and an ethernet OTA that frees the RTPS heap first (D46), 0.4.11 with the hall stall guard at 2 s and 0.8x the current cap, 0.4.12 with the RTPS rebuild when MotorCommands stop (D47), 0.4.13 with the network watchdog, the reboot-on-task-watchdog and the core dump over ethernet (D48), 0.4.14 with the rtps_protocol stack at 6144 B (D49)); no git stamp yet.
+- `fw_version` is a constant in `motor_params.hpp` (0.2.0 with the tuning topic, 0.3.0 with true-zero gains, 0.3.2 with the hub20 15 A boot cap and halved speed Kp, 0.4.0 with the hub20 30 A peak budget, VDS 0.20 V and 50 Hz MotorState, 0.4.1 with the hub20 150 rpm/s accel ceiling and 2 A/ms iq slew, 0.4.2 with the hub20 1 ms soft trip, 0.4.3 with hub20 VDS 0.30 V, 0.4.4 with the rest-hold settle/pull-back fix and the railed fast trip, 0.4.5 with the hub20 per-wheel speed gains, 2 Hz hall tracking and 22 V current loop (D44, 0.4.6 with the sampler ISR at interrupt priority 2 and in IRAM, atomic duty writes and the USB stdout drain), 0.4.7 with the flatbot hall PLL at 3 Hz, 0.4.8 with espp/rtps 1.4 and RTPS peers limited to espp boards, 0.4.9 with one hub20 hall speed tune for both drive wheels, Kp 0.7 / Ki 0.6 (D45), 0.4.10 with every espp component on 1.4.3, RTPS sized back into the wheel's heap, the reset reason in the ethernet info and an ethernet OTA that frees the RTPS heap first (D46), 0.4.11 with the hall stall guard at 2 s and 0.8x the current cap, 0.4.12 with the RTPS rebuild when MotorCommands stop (D47), 0.4.13 with the network watchdog, the reboot-on-task-watchdog and the core dump over ethernet (D48), 0.4.14 with the rtps_protocol stack at 6144 B (D49), 0.4.15 with a 1472 B RTPS receive buffer, a 4096 B rtps_reactor stack and every RTPS task's and netwd's unused stack in `atos` (D50)); no git stamp yet.
 - espp on the board keeps reader proxies of dead host participants (one extra
   copy of every sample per MIB restart). Needs a fix in espp itself.
 - espp gives an ESP32 participant the same GUID on every boot (from the MAC),

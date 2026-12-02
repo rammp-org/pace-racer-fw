@@ -44,10 +44,11 @@
 #include "logger.hpp"
 #include "net_monitor.hpp"
 #include "pace-racer-board.hpp"
+#include "rtps/communication/EsppTransport.hpp" // the transport's default task configs
+#include "rtps/entities/Domain.hpp" // sizeof(rtps::Domain): the participant's largest single allocation
 #include "rtps_interface.hpp"
 #include "rtps_participant.hpp"
 #include "rtps_pubsub.hpp"
-#include "rtps/entities/Domain.hpp" // sizeof(rtps::Domain): the participant's largest single allocation
 #include "task.hpp"
 
 namespace atoslink {
@@ -85,6 +86,9 @@ struct Counters {
   std::atomic<uint32_t> rebuilds{0};   ///< participant rebuilt because commands stopped (D47)
   std::atomic<uint32_t> ticks{0};      ///< link task ticks: the network watchdog's liveness signal
 };
+
+/// The RTPS reactor task's stack (D50; espp/rtps default 8192).
+inline constexpr size_t kReactorStackBytes = 4096;
 
 /// Heap floor for a rebuild on silence: below this much free internal heap
 /// (with the participant up; the board idles near 34 KB, D46) something else is
@@ -320,6 +324,13 @@ private:
       counters_.cmd_matched.fetch_add(1, std::memory_order_relaxed);
     };
     pcfg.log_level = espp::Logger::Verbosity::WARN;
+    // The reactor loop only select()s and hands readable sockets to the
+    // workers; it runs no reader callback. espp/rtps gives it the workers'
+    // 8 KB stack (THREAD_POOL_READER_STACKSIZE covers both); espp's own
+    // SocketReactor default for the same loop is 4 KB. 4 KB back to the heap
+    // per participant (D50); 'atos' prints what it leaves unused.
+    pcfg.tasks.reactor = rtps::EsppTransport::TaskConfig{}.reactor_task;
+    pcfg.tasks.reactor->stack_size_bytes = kReactorStackBytes;
     participant_ = std::make_unique<espp::RtpsParticipant>(pcfg);
     if (!participant_->start()) {
       logger_->error("atos: participant start failed on {}", ip);
