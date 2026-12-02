@@ -109,3 +109,16 @@ CONFIG_LWIP_MAX_SOCKETS=16
 CONFIG_RTPS_LIMIT_MAX_NUM_UNMATCHED_REMOTE_WRITERS=20
 CONFIG_RTPS_LIMIT_MAX_NUM_UNMATCHED_REMOTE_READERS=20
 CONFIG_RTPS_ENABLE_RPC=n
+
+# Task watchdog that reboots (D48). The default only prints, from an ISR
+# straight to UART0, which a sealed wheel has no cable on: a task that starves
+# an idle task for good (as the espp/rtps 1.3.3 spin did, #22) left the wheel
+# alive and silent until a power cycle. With PANIC the chip resets, writes a
+# core dump (readable over ethernet, module 4) and reports TASK_WDT.
+# Nothing legitimate keeps an idle task off its core for 10 s: the console loop
+# sleeps 50 ms per poll, the FOC task blocks on a notify (100 ms timeout),
+# supervisor/stream/link tasks wait on deadlines, and flash erase yields every
+# 20 ms (SPI_FLASH_YIELD_DURING_ERASE, the default). 10 s instead of the
+# default 5 s is margin for anything not found by that read.
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10

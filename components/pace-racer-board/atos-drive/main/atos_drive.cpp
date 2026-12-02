@@ -1928,16 +1928,20 @@ extern "C" void app_main(void) {
                   return fmt::format(
                       "\"axis\":{},\"axis_name\":\"{}\",\"fb\":\"{}\",\"hall_cal\":{},"
                       "\"enc_cal\":{},\"motor\":\"{}\",\"api\":{},\"rtps_restarts\":{},"
-                      "\"rtps_rebuilds\":{}",
+                      "\"rtps_rebuilds\":{},\"core_dump\":{}{}{}",
                       (int)g_axis.axis_id, axiscfg::axis_name(g_axis.axis_id),
                       axiscfg::feedback_name(g_axis.feedback),
                       g_axis.hall_calibrated() ? "true" : "false",
                       g_axis.enc_calibrated() ? "true" : "false", motor::kName,
                       RAMMP_MOTOR_API_VERSION,
                       g_link ? g_link->counters().restarts.load(std::memory_order_relaxed) : 0u,
-                      g_link ? g_link->counters().rebuilds.load(std::memory_order_relaxed) : 0u);
+                      g_link ? g_link->counters().rebuilds.load(std::memory_order_relaxed) : 0u,
+                      g_demo_link->core_dump().has_core_dump() ? "true" : "false",
+                      g_link && g_link->monitor() ? "," : "",
+                      g_link && g_link->monitor() ? g_link->monitor()->info_json() : std::string{});
                 },
             .ip_fn = []() { return g_link ? g_link->ip() : std::string{}; },
+            .core_dump = &g_demo_link->core_dump(),
         },
         g_demo_link->ota());
     if (g_eth_link->start())
@@ -2158,7 +2162,7 @@ extern "C" void app_main(void) {
                  "restarts={} rebuilds={} | "
                  "state={} mode={} fault={} cmd_age={}ms seq={} ack={} | pos={:.3f} rad vel={:.3f} "
                  "rad/s tq={:.2f} Nm lim tq={:.1f} vel={:.1f} acc={:.1f} | tune rx={} ack={} "
-                 "kp={:.3g} ki={:.3g} pll={:.1f} | heap free={} min={} largest={}\n",
+                 "kp={:.3g} ki={:.3g} pll={:.1f} | heap free={} min={} largest={} | {}\n",
                  g_link->up() ? "up" : "down", g_link->ip(), c.rx.load(), c.tx_ok.load(),
                  c.tx_fail.load(), c.overrun.load(), c.cmd_matched.load(), c.state_matched.load(),
                  c.restarts.load(), c.rebuilds.load(),
@@ -2167,7 +2171,8 @@ extern "C" void app_main(void) {
                  st.vel_limit_eff, st.accel_limit_eff, c.rx_tune.load(), st.tuning_ack, st.speed_kp,
                  st.speed_ki, st.hall_pll_hz, heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
-                 heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+                 heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                 g_link->monitor() ? g_link->monitor()->status() : std::string("netwd off"));
     } else if (strcmp(line, "bootlog") == 0) {
       // Replay the boot-time DRV fault checks. The first line with a nonzero
       // fault1/vgs2 names the boot step that latched it.
