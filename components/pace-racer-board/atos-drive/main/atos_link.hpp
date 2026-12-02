@@ -23,6 +23,11 @@
 // MIB's lease on this board to run out, and brings it back on the current
 // lease. That is the backstop for a MIB that rebooted with the same GUID while
 // this board still held its old proxies (it then drops every new command).
+//
+// Network watchdog (D48, net_watch.hpp / net_monitor.hpp): a separate task
+// watches below RTPS (frames from the W5500, lwIP's tcpip thread, this link
+// task's tick) and restarts the ethernet driver, then the chip, when the
+// board's own network has died.
 
 #include <atomic>
 #include <chrono>
@@ -37,11 +42,13 @@
 
 #include "link_watch.hpp"
 #include "logger.hpp"
+#include "net_monitor.hpp"
 #include "pace-racer-board.hpp"
+#include "rtps/communication/EsppTransport.hpp" // the transport's default task configs
+#include "rtps/entities/Domain.hpp" // sizeof(rtps::Domain): the participant's largest single allocation
 #include "rtps_interface.hpp"
 #include "rtps_participant.hpp"
 #include "rtps_pubsub.hpp"
-#include "rtps/entities/Domain.hpp" // sizeof(rtps::Domain): the participant's largest single allocation
 #include "task.hpp"
 
 namespace atoslink {
@@ -77,7 +84,11 @@ struct Counters {
   std::atomic<uint32_t> cmd_matched{0}; ///< remote writer found for our command reader
   std::atomic<uint32_t> state_matched{0}; ///< remote reader found for our state writer
   std::atomic<uint32_t> rebuilds{0};   ///< participant rebuilt because commands stopped (D47)
+  std::atomic<uint32_t> ticks{0};      ///< link task ticks: the network watchdog's liveness signal
 };
+
+/// The RTPS reactor task's stack (D50; espp/rtps default 8192).
+inline constexpr size_t kReactorStackBytes = 4096;
 
 /// Heap floor for a rebuild on silence: below this much free internal heap
 /// (with the participant up; the board idles near 34 KB, D46) something else is
@@ -121,8 +132,12 @@ public:
         .log_level = espp::Logger::Verbosity::WARN,
     });
     task_->start();
+    start_monitor(bsp);
     return true;
   }
+
+  /// The network watchdog, or nullptr if it could not start.
+  const netmon::Monitor *monitor() const { return monitor_.get(); }
 
   void stop() {
     if (task_) {
@@ -161,6 +176,7 @@ public:
 private:
   bool tick(std::mutex &m, std::condition_variable &cv) {
     static auto next = std::chrono::steady_clock::now();
+    counters_.ticks.fetch_add(1, std::memory_order_relaxed);
     const auto now_ms = [] {
       return (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(
                  std::chrono::steady_clock::now().time_since_epoch())
@@ -225,6 +241,29 @@ private:
     return false;
   }
 
+  void start_monitor(espp::PaceRacerBoard &bsp) {
+    auto *eth = bsp.ethernet();
+    monitor_ = std::make_unique<netmon::Monitor>(netmon::Monitor::Config{
+        .eth = bsp.eth_handle(),
+        .netif = eth ? eth->netif() : nullptr,
+        .link_up = [&bsp]() { return bsp.ethernet_link_up(); },
+        .has_ip = [this]() { return !ip().empty(); },
+        .drive_stopped =
+            [this]() {
+              const Drive d = cfg_.drive_fn ? cfg_.drive_fn() : Drive{};
+              return linkwatch::drive_stopped(d.state, d.console_drive);
+            },
+        .link_ticks = [this]() { return counters_.ticks.load(std::memory_order_relaxed); },
+        .rtps_restarts = [this]() { return counters_.restarts.load(std::memory_order_relaxed); },
+        .rtps_rebuilds = [this]() { return counters_.rebuilds.load(std::memory_order_relaxed); },
+        .logger = logger_,
+    });
+    if (!monitor_->start()) {
+      logger_->error("atos: network watchdog failed to start");
+      monitor_.reset();
+    }
+  }
+
   /// The rebuild backstop (D47): one step per tick; on REBUILD, tear down and
   /// let the bring-up above wait out the hold.
   void watch_silence(uint32_t now) {
@@ -285,6 +324,13 @@ private:
       counters_.cmd_matched.fetch_add(1, std::memory_order_relaxed);
     };
     pcfg.log_level = espp::Logger::Verbosity::WARN;
+    // The reactor loop only select()s and hands readable sockets to the
+    // workers; it runs no reader callback. espp/rtps gives it the workers'
+    // 8 KB stack (THREAD_POOL_READER_STACKSIZE covers both); espp's own
+    // SocketReactor default for the same loop is 4 KB. 4 KB back to the heap
+    // per participant (D50); 'atos' prints what it leaves unused.
+    pcfg.tasks.reactor = rtps::EsppTransport::TaskConfig{}.reactor_task;
+    pcfg.tasks.reactor->stack_size_bytes = kReactorStackBytes;
     participant_ = std::make_unique<espp::RtpsParticipant>(pcfg);
     if (!participant_->start()) {
       logger_->error("atos: participant start failed on {}", ip);
@@ -362,6 +408,7 @@ private:
   std::unique_ptr<espp::Subscriber<rammp::MotorCommand>> subscriber_;
   std::unique_ptr<espp::Subscriber<rammp::MotorTuning>> tuning_sub_;
   std::unique_ptr<espp::Task> task_;
+  std::unique_ptr<netmon::Monitor> monitor_;
   Counters counters_;
 };
 

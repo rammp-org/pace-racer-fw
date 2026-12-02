@@ -274,6 +274,7 @@ public:
   /// Reply on the vendor stream (blocking, bounded): for request/reply modules.
   void reply(std::span<const uint8_t> frame) { usb_.write_vendor(frame); }
   espp::Ota &ota() { return ota_; }
+  espp::CoreDump &core_dump() { return core_dump_; }
   espp::UsbDevice &usb() { return usb_; }
 
 private:

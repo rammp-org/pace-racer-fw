@@ -14,6 +14,8 @@
 //                                stdout mirrored out as LOG frames while a
 //                                client is connected
 //                 0x20 system    RESET, INFO (same wire format as USB)
+//                 4    core dump espp::CoreDumpService on DemoLink's CoreDump
+//                                (crash report, core.elf, erase), when given
 //                 0xFF discovery
 //   UDP :5556   "PACE?" in (broadcast or unicast) -> one JSON line back,
 //               unicast to the asker: who this board is and where to connect.
@@ -82,6 +84,9 @@ public:
     std::function<std::string()> info_json{nullptr};
     /// The current IPv4 lease, empty when there is none.
     std::function<std::string()> ip_fn{nullptr};
+    /// Serve the flash core dump (module 4) over ethernet too. A sealed wheel
+    /// has no USB, so this is the only way to read why it last crashed.
+    espp::CoreDump *core_dump{nullptr};
     /// Seconds of (lease + server accepting) after which a PENDING_VERIFY
     /// image confirms itself. 0 = never (pure host-driven).
     uint32_t self_verify_after_s{20};
@@ -112,6 +117,12 @@ public:
     worker_.register_module(
         kSystemModule, [this](const espp::stream_frame::Frame &f) { handle_system(f); },
         {.name = "System", .app = "", .description = "Reset and device info", .protocol = ""});
+    if (cfg_.core_dump) {
+      coredump_service_ = std::make_unique<espp::CoreDumpService>(
+          *cfg_.core_dump,
+          espp::CoreDumpService::Config{.send = [this](std::span<const uint8_t> f) { send(f); }});
+      worker_.register_module(*coredump_service_);
+    }
     worker_.serve_discovery(cfg_.product, ota_.running_app_description().version);
     ota_guard_.set_after_abort(cfg_.after_ota_abort);
   }
@@ -417,6 +428,7 @@ private:
   OtaGuard ota_guard_;
   espp::OtaService ota_service_;
   espp::DispatcherWorker worker_;
+  std::unique_ptr<espp::CoreDumpService> coredump_service_;
   std::unique_ptr<espp::Task> task_;
 
   std::atomic<bool> running_{false};
