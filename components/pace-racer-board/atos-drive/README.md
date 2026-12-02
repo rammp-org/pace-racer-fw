@@ -12,11 +12,12 @@ encoder commutation, guards and console are the parent's. Added:
 | `main/motor_params.hpp` | pole pairs, Kt, speed/current/accel ceilings, hold current; three profiles, selected at build time |
 | `main/axis_config.hpp` | NVS: `axis_id`, feedback source, encoder offset, hall table |
 | `main/atos_link.hpp` | DHCP ethernet, RTPS participant, the two endpoints, 50 Hz publish |
+| `main/link_watch.hpp` | when to rebuild the participant because MotorCommands stopped (D47) |
 | `main/drive_supervisor.hpp` | the state machine, watchdog, limits, and the MotorCommand -> FOC mapping |
 | `main/hall_drive.hpp` | hall commutation; the speed for the loop comes from a 5 Hz tracking loop on the step count |
 | `main/atos_drive.cpp` | the parent app plus hooks, the supervisor task, feedback guards, and the ATOS console commands |
 | `tests/host_mib/` | host-side MIB stand-in: a native RTPS participant that streams commands and prints state |
-| `tests/host_supervisor/` | host tests of the supervisor's accel ceiling, the iq slew, the soft-trip rule and the rest hold (`cmake -S . -B build && cmake --build build && ctest --test-dir build`) |
+| `tests/host_supervisor/` | host tests of the supervisor's accel ceiling, the iq slew, the soft-trip rule, the rest hold and the rebuild-on-silence rule (`cmake -S . -B build && cmake --build build && ctest --test-dir build`) |
 | `tools/provision.py` | plug in a board over USB: flash, set axis and feedback, hall-calibrate, report |
 
 ## Build
@@ -105,6 +106,19 @@ does) or Tailscale swallows the traffic.
 
 The MIB, or `tests/host_mib/mib_stub`, streams `MotorCommand` at 10..50 Hz.
 200 ms without a command: safe stop, then hold, then `FAULT(WATCHDOG)`.
+
+3 s without a command, with the drive already stopped (DISARMED, HOLDING or
+FAULT, and no console command driving), the board rebuilds its RTPS
+participant: down for 15 s, so the MIB forgets it too, then back on the same
+lease (D47, `main/link_watch.hpp`). That recovers a board that kept a rebooted
+MIB's old proxies and dropped its new commands. The wait doubles per rebuild
+(10 s after the first, since a fresh participant gets 10 s to discover the
+MIB, then 12, 24, 48, 60 s) and drops back to 3 s once commands arrive, so a
+MIB that is simply off costs one rebuild a minute or so. Each rebuild logs one
+`atos: no MotorCommand for ...; RTPS rebuild #n` line; the count is
+`rebuilds=` in `atos` and `rtps_rebuilds` in the ethernet info and the PACE?
+reply. It holds off while free internal heap is under 16 KB, and a bring-up
+waits until the heap has a block for the 28.7 KB `rtps::Domain`.
 
 Limits: a `torque_limit` / `vel_limit` of 0 is the ceiling in `motor_params.hpp`.
 `accel_limit` 0 is a step, unless the profile has an acceleration ceiling
@@ -232,6 +246,10 @@ loop is tracking, 0 outside a speed loop. Verified on drive_left: `hv 20` at
 - Two boards on one network; induced VDS/thermal/sampler faults; any load.
 - The hub motor: quadrature encoder source (PCNT) with hall-edge sync, R/L
   measurement, current-loop retune. `ATOS_MOTOR=hub20` only swaps constants.
-- `fw_version` is a constant in `motor_params.hpp` (0.2.0 with the tuning topic, 0.3.0 with true-zero gains, 0.3.2 with the hub20 15 A boot cap and halved speed Kp, 0.4.0 with the hub20 30 A peak budget, VDS 0.20 V and 50 Hz MotorState, 0.4.1 with the hub20 150 rpm/s accel ceiling and 2 A/ms iq slew, 0.4.2 with the hub20 1 ms soft trip, 0.4.3 with hub20 VDS 0.30 V, 0.4.4 with the rest-hold settle/pull-back fix and the railed fast trip, 0.4.5 with the hub20 per-wheel speed gains, 2 Hz hall tracking and 22 V current loop (D44, 0.4.6 with the sampler ISR at interrupt priority 2 and in IRAM, atomic duty writes and the USB stdout drain), 0.4.7 with the flatbot hall PLL at 3 Hz, 0.4.8 with espp/rtps 1.4 and RTPS peers limited to espp boards, 0.4.9 with one hub20 hall speed tune for both drive wheels, Kp 0.7 / Ki 0.6 (D45), 0.4.10 with every espp component on 1.4.3, RTPS sized back into the wheel's heap, the reset reason in the ethernet info and an ethernet OTA that frees the RTPS heap first (D46), 0.4.11 with the hall stall guard at 2 s and 0.8x the current cap); no git stamp yet.
+- `fw_version` is a constant in `motor_params.hpp` (0.2.0 with the tuning topic, 0.3.0 with true-zero gains, 0.3.2 with the hub20 15 A boot cap and halved speed Kp, 0.4.0 with the hub20 30 A peak budget, VDS 0.20 V and 50 Hz MotorState, 0.4.1 with the hub20 150 rpm/s accel ceiling and 2 A/ms iq slew, 0.4.2 with the hub20 1 ms soft trip, 0.4.3 with hub20 VDS 0.30 V, 0.4.4 with the rest-hold settle/pull-back fix and the railed fast trip, 0.4.5 with the hub20 per-wheel speed gains, 2 Hz hall tracking and 22 V current loop (D44, 0.4.6 with the sampler ISR at interrupt priority 2 and in IRAM, atomic duty writes and the USB stdout drain), 0.4.7 with the flatbot hall PLL at 3 Hz, 0.4.8 with espp/rtps 1.4 and RTPS peers limited to espp boards, 0.4.9 with one hub20 hall speed tune for both drive wheels, Kp 0.7 / Ki 0.6 (D45), 0.4.10 with every espp component on 1.4.3, RTPS sized back into the wheel's heap, the reset reason in the ethernet info and an ethernet OTA that frees the RTPS heap first (D46), 0.4.11 with the hall stall guard at 2 s and 0.8x the current cap, 0.4.12 with the RTPS rebuild when MotorCommands stop (D47)); no git stamp yet.
 - espp on the board keeps reader proxies of dead host participants (one extra
   copy of every sample per MIB restart). Needs a fix in espp itself.
+- espp gives an ESP32 participant the same GUID on every boot (from the MAC),
+  so a peer that outlives a reboot keeps the old proxies and drops the new
+  samples as old. D47 is the board's backstop; the fix belongs in espp (a
+  fresh GUID per participant start, or a dispose announced on stop).
