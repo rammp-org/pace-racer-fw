@@ -2162,7 +2162,8 @@ extern "C" void app_main(void) {
                  "restarts={} rebuilds={} | "
                  "state={} mode={} fault={} cmd_age={}ms seq={} ack={} | pos={:.3f} rad vel={:.3f} "
                  "rad/s tq={:.2f} Nm lim tq={:.1f} vel={:.1f} acc={:.1f} | tune rx={} ack={} "
-                 "kp={:.3g} ki={:.3g} pll={:.1f} | heap free={} min={} largest={} | {}\n",
+                 "kp={:.3g} ki={:.3g} pll={:.1f} | heap free={} min={} largest={} | "
+                 "rtps_protocol stack unused={} | {}\n",
                  g_link->up() ? "up" : "down", g_link->ip(), c.rx.load(), c.tx_ok.load(),
                  c.tx_fail.load(), c.overrun.load(), c.cmd_matched.load(), c.state_matched.load(),
                  c.restarts.load(), c.rebuilds.load(),
@@ -2172,6 +2173,12 @@ extern "C" void app_main(void) {
                  st.speed_ki, st.hall_pll_hz, heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
                  heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                 // Bytes of the protocol task's stack never touched (D49); -1 while
+                 // the participant is down.
+                 [] {
+                   TaskHandle_t t = xTaskGetHandle("rtps_protocol");
+                   return t ? (int)uxTaskGetStackHighWaterMark(t) : -1;
+                 }(),
                  g_link->monitor() ? g_link->monitor()->status() : std::string("netwd off"));
     } else if (strcmp(line, "bootlog") == 0) {
       // Replay the boot-time DRV fault checks. The first line with a nonzero

@@ -110,6 +110,12 @@ CONFIG_RTPS_LIMIT_MAX_NUM_UNMATCHED_REMOTE_WRITERS=20
 CONFIG_RTPS_LIMIT_MAX_NUM_UNMATCHED_REMOTE_READERS=20
 CONFIG_RTPS_ENABLE_RPC=n
 
+# Protocol task ("rtps_protocol") stack, 4096 B by default (D49). Both chair
+# wheels' stored core dumps (two different earlier builds) are "A stack
+# overflow in task rtps_protocol has been detected". 6144 B costs 2 KB of heap
+# per participant; 'atos' prints the bytes that stay unused.
+CONFIG_RTPS_SPDP_WRITER_STACKSIZE=6144
+
 # Task watchdog that reboots (D48). The default only prints, from an ISR
 # straight to UART0, which a sealed wheel has no cable on: a task that starves
 # an idle task for good (as the espp/rtps 1.3.3 spin did, #22) left the wheel
