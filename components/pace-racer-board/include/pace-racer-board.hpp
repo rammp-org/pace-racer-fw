@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -472,6 +473,10 @@ protected:
   static constexpr auto DRIVER_CS_PIN = GPIO_NUM_39;
 
   static constexpr uint64_t core_update_period_us = 1000; // 1 ms
+  /// At most one rate-limited encoder log line (bad frame, read error, velocity
+  /// limit) in this time. The update runs every core_update_period_us in the
+  /// esp_timer task, so without a limit a dead SSI link logs at that rate.
+  static constexpr std::chrono::seconds encoder_log_rate_limit{10};
   static constexpr auto ENCODER_SPI_HOST = SPI3_HOST;
   static constexpr auto ENCODER_SPI_CLK_SPEED = 8 * 1000 * 1000; // max is 8 MHz
   static constexpr auto ENCODER_SPI_MISO_PIN = GPIO_NUM_35;

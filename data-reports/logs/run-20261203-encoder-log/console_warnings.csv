@@ -1,0 +1,5 @@
+uptime_s,line
+300.383,"CRC mismatch: got 0x3f, expected 0x0e"
+310.383,"CRC mismatch: got 0x3f, expected 0x0e"
+320.383,"CRC mismatch: got 0x3f, expected 0x0e"
+330.384,"CRC mismatch: got 0x3f, expected 0x0e"

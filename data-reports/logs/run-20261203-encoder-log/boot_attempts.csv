@@ -1,0 +1,7 @@
+case,wheel,firmware,encoder_frames,boots_tried,boots_failed_task_wdt,how_known
+power-on 11:47,drive_left,0.4.20 v0.1.0-65-g59a8236,floating line,34,33,wheel's RTC boot counters at 12:24 (boots 34 wdt 33) and its core dump
+power-on 11:47,drive_right,0.4.20 v0.1.0-65-g59a8236,floating line,135,134,wheel's RTC boot counters at 12:24 (boots 135 wdt 134) and its core dump
+forced test 12:37,drive_right,0.4.21 + test hook v0.1.0-44-g4895e04,every frame FF FF FF,1,1,drive_right_1s.csv and the core dump; the bootloader then went back to 0.4.20
+forced test 12:40,drive_right,0.4.22 + test hook v0.1.0-45-g03886e3,every frame FF FF FF,1,0,drive_right_1s.csv; ran 5.8 min
+flash 12:46,drive_right,0.4.22 v0.1.0-44-g5aa460d,floating line,1,0,drive_right_1s.csv
+flash 12:47,drive_left,0.4.22 v0.1.0-44-g5aa460d,floating line,1,0,both_wheels_2s.csv
