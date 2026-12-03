@@ -244,7 +244,39 @@ inline constexpr float kHoldMaxRpm = 30.0f;
 inline constexpr uint32_t kStateHz = 50;
 
 // Command watchdog, ms. The contract: the MIB sends >= 10 Hz, idle or not.
+// A command this old while the drive is energized is a SOFT timeout (D55): the
+// same safe stop and hold as ever, but the board recovers by itself once a
+// healthy stream is back. Timing and stopping are unchanged from D12/D17.
 inline constexpr uint32_t kWatchdogMs = 200;
+
+// Soft command timeout (D55). A soft timeout that has not recovered this long
+// after it began latches FAULT(WATCHDOG) exactly as the 200 ms watchdog used to
+// (hold, then a new clear_fault_req_id or DISARMED). The owner's number ("a
+// minute or so"), his to tune: wheel restarts on 2026-12-03 took 6 to 13 s to
+// get commands back four times and 65 and 90 s twice, so a minute does not
+// cover the slow ones; a longer value only lengthens a hold, never motion.
+inline constexpr uint32_t kWatchdogHardMs = 60000;
+// "Healthy stream" = this many commands in a row, each within kWatchdogMs of
+// the one before, seq moving forward, spanning at least kRecoverSpanMs. At the
+// MIB's 20 Hz that is 150 ms of normal stream (10 Hz, the contract's floor:
+// 300 ms). Commands under kRecoverMinSpacingMs after the last one counted are
+// not counted, so a burst of late commands released at once is one arrival;
+// one stray command never recovers.
+inline constexpr uint32_t kRecoverCmds = 4;
+inline constexpr uint32_t kRecoverSpanMs = 150;
+inline constexpr uint32_t kRecoverMinSpacingMs = 25;
+// Flapping: more than kSoftFlapMax soft timeouts begun inside kSoftFlapWindowMs
+// and the next one latches like the hard timeout, so a marginal link cannot
+// stop-start the chair indefinitely.
+inline constexpr uint32_t kSoftFlapMax = 5;
+inline constexpr uint32_t kSoftFlapWindowMs = 60000;
+// A soft timeout still holding this long after it began is reported to the MIB
+// as FAULT(WATCHDOG) (MotorState only; the board still recovers by itself).
+// Today's MIB stops both wheels when either reports FAULT and only then, so
+// this bounds how long it can drive one wheel while the other holds. 1 s
+// covers the MIB stalls measured on 2026-12-03 (100 to 708 ms) plus the
+// recovery stream.
+inline constexpr uint32_t kSoftFaultReportMs = 1000;
 
 // MotorTuning bounds (D37). The wire carries SI (A per rad/s, A per rad, Hz);
 // the loop runs in A/rpm. Anything a MotorTuning asks for is clamped into
@@ -257,7 +289,7 @@ inline constexpr float kTuneKiMinRpm = 0.0f, kTuneKiMaxRpm = 4.0f;   // A/rpm-s
 inline constexpr float kTunePllMinHz = 0.5f, kTunePllMaxHz = 50.0f;
 
 // Firmware version reported in MotorState (major<<24 | minor<<16 | patch).
-inline constexpr uint32_t kFwVersion = (0u << 24) | (4u << 16) | 22u;
+inline constexpr uint32_t kFwVersion = (0u << 24) | (4u << 16) | 23u;
 
 // Conversions.
 inline constexpr float kPi = 3.14159265358979f;

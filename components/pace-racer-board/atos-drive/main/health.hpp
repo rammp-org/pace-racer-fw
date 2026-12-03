@@ -150,6 +150,11 @@ struct Health {
   uint32_t cmd_received{0}, cmd_streams{0}, gap_max_ms{0}, gap_recent_ms{0}, gaps_half{0},
       gaps_watchdog{0}, age_max_armed_ms{0}, seq_lost{0}, seq_reorder{0}, watchdog_trips{0};
   uint32_t watchdog_ms{0};
+  // Soft command timeout (D55): begun, recovered without a clear, latched as
+  // FAULT(WATCHDOG) (hard timeout or flapping), the longest, and whether one is
+  // under way.
+  uint32_t soft_timeouts{0}, soft_recoveries{0}, hard_faults{0}, soft_max_ms{0};
+  bool soft_now{false};
   // Console (R7): CSV stream off, prints wait for the UART, bytes its FIFO refused.
   bool csv_quiet{false}, uart_waits{true};
   uint32_t uart_dropped{0};
@@ -188,8 +193,12 @@ inline std::string health_json(const Health &h) {
           h.gaps_watchdog);
   appendf(s,
           ",\"age_max_armed_ms\":%" PRIu32 ",\"seq_lost\":%" PRIu32 ",\"seq_reorder\":%" PRIu32
-          ",\"wd_trips\":%" PRIu32 ",\"wd_ms\":%" PRIu32 "}",
+          ",\"wd_trips\":%" PRIu32 ",\"wd_ms\":%" PRIu32,
           h.age_max_armed_ms, h.seq_lost, h.seq_reorder, h.watchdog_trips, h.watchdog_ms);
+  appendf(s,
+          ",\"soft\":%" PRIu32 ",\"recovered\":%" PRIu32 ",\"hard\":%" PRIu32
+          ",\"soft_max_ms\":%" PRIu32 ",\"soft_now\":%d}",
+          h.soft_timeouts, h.soft_recoveries, h.hard_faults, h.soft_max_ms, h.soft_now ? 1 : 0);
   appendf(s,
           ",\"console\":{\"csv_quiet\":%d,\"uart_waits\":%d,\"uart_dropped\":%" PRIu32
           ",\"log_dropped\":%" PRIu32 ",\"log_peak\":%" PRIu32 "}}",

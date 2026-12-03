@@ -85,6 +85,8 @@ static void test_health() {
   h.cmd_received = h.cmd_streams = h.gap_max_ms = h.gap_recent_ms = h.gaps_half = big;
   h.gaps_watchdog = h.age_max_armed_ms = h.seq_lost = h.seq_reorder = h.watchdog_trips = big;
   h.watchdog_ms = big;
+  h.soft_timeouts = h.soft_recoveries = h.hard_faults = h.soft_max_ms = big;
+  h.soft_now = true;
   h.csv_quiet = true;
   h.uart_dropped = h.log_dropped = h.log_peak = big;
   const std::string s = health::health_json(h);
@@ -97,11 +99,16 @@ static void test_health() {
         "\"seq_lost\":", "\"wd_trips\":", "\"console\":{",
         "\"uart_dropped\":", "\"log_dropped\":", "\"log_peak\":"})
     CHECK(has(s, key));
+  // The soft command timeout's counters (D55), inside "cmd".
+  for (const char *key :
+       {"\"soft\":", "\"recovered\":", "\"hard\":", "\"soft_max_ms\":", "\"soft_now\":1}"})
+    CHECK(has(s, key));
 
   // A fresh board: small numbers, same shape.
   const std::string z = health::health_json(health::Health{});
   CHECK(well_formed(z));
   CHECK(has(z, "\"wd_trips\":0"));
+  CHECK(has(z, "\"soft\":0,\"recovered\":0,\"hard\":0,\"soft_max_ms\":0,\"soft_now\":0}"));
   CHECK(has(z, "\"console\":{\"csv_quiet\":0,\"uart_waits\":1,\"uart_dropped\":0,"
                "\"log_dropped\":0,\"log_peak\":0}}"));
 }
