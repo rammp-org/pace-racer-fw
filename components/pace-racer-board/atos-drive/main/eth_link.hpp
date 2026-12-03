@@ -356,11 +356,18 @@ private:
   void flush_log() {
     if (client_lost_.exchange(false))
       close_client();
-    std::deque<std::vector<uint8_t>> batch;
     {
       std::lock_guard<std::mutex> lk(log_mutex_);
       if (log_q_.empty())
         return;
+    }
+    // Only now: a libstdc++ deque allocates its map and first node (about
+    // 550 B, two allocations) when constructed, and this runs every serve
+    // iteration, 20 times a second or more, with or without a client. Only
+    // this task takes frames out, so the queue is still non-empty below.
+    std::deque<std::vector<uint8_t>> batch;
+    {
+      std::lock_guard<std::mutex> lk(log_mutex_);
       batch.swap(log_q_);
       log_bytes_ = 0;
     }
