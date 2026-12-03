@@ -180,12 +180,82 @@ static void test_hall_gains_for_axis() {
   CHECK(motor::kHallPllHz >= motor::kTunePllMinHz && motor::kHallPllHz <= motor::kTunePllMaxHz);
 }
 
+// Command-stream statistics (PACE?health "cmd"): gaps, lost and reordered
+// seq, stream breaks and watchdog trips, without changing what the watchdog does.
+static void test_cmd_stats() {
+  Fake f;
+  auto s = make(f);
+  g_fake_now_us = 5000000;
+  const auto send = [&](uint8_t seq, uint32_t after_ms) {
+    g_fake_now_us += (int64_t)after_ms * 1000;
+    auto c = vel_cmd(seq, 1.0f, 0.0f);
+    s.on_command(c);
+    s.tick();
+  };
+  send(10, 0); // first command: a stream begins, no gap yet
+  auto st = s.cmd_stats();
+  CHECK(st.received == 1 && st.streams == 1 && st.gap_max_ms == 0);
+  CHECK(s.board_state() == rammp::BoardState::ARMED);
+
+  send(11, 50);
+  send(12, 50);
+  st = s.cmd_stats();
+  CHECK(st.received == 3 && st.gap_max_ms == 50 && st.seq_lost == 0 && st.seq_reorder == 0);
+  CHECK(st.gaps_half == 0 && st.gaps_watchdog == 0 && st.age_max_armed_ms == 0);
+
+  // Two commands lost on the way: seq skips 13 and 14, the gap is 150 ms.
+  send(15, 150);
+  st = s.cmd_stats();
+  CHECK(st.seq_lost == 2 && st.gap_max_ms == 150 && st.gaps_half == 1 && st.gaps_watchdog == 0);
+  CHECK(st.watchdog_trips == 0 && s.board_state() == rammp::BoardState::ARMED);
+
+  // A late duplicate and a wrap are told apart: 15 again is a reorder, 255 -> 0 is +1.
+  send(15, 20);
+  CHECK(s.cmd_stats().seq_reorder == 1);
+  send(255, 20);
+  const uint32_t lost_before_wrap = s.cmd_stats().seq_lost;
+  send(0, 20);
+  CHECK(s.cmd_stats().seq_lost == lost_before_wrap);
+
+  // 250 ms without a command while ARMED: the watchdog stops the drive, once.
+  for (int i = 0; i < 25; i++)
+    tick(s);
+  CHECK(s.board_state() != rammp::BoardState::ARMED);
+  CHECK(s.cmd_stats().watchdog_trips == 1);
+  for (int i = 0; i < 25; i++)
+    tick(s);
+  st = s.cmd_stats();
+  CHECK(st.watchdog_trips == 1);
+  // The oldest command a tick saw while ARMED is the one that tripped it.
+  CHECK(st.age_max_armed_ms >= motor::kWatchdogMs && st.age_max_armed_ms < motor::kWatchdogMs + 20);
+
+  // The next command ends a 500 ms gap: watchdog-sized, still inside the stream.
+  send(1, 0);
+  st = s.cmd_stats();
+  CHECK(st.gaps_watchdog == 1 && st.gap_max_ms == 500);
+  CHECK(st.gap_recent_ms >= 500);
+
+  // A MIB that was away for 3 s and restarts its seq: a new stream, not a loss.
+  const uint32_t lost = st.seq_lost, reorder = st.seq_reorder, gmax = st.gap_max_ms;
+  send(200, 3000);
+  st = s.cmd_stats();
+  CHECK(st.streams == 2 && st.seq_lost == lost && st.seq_reorder == reorder);
+  CHECK(st.gap_max_ms == gmax && st.gap_recent_ms >= 3000);
+
+  // The recent maximum forgets after two 10 s windows of a healthy stream.
+  uint8_t seq = 201;
+  for (int i = 0; i < 450; i++) // 22.5 s
+    send(seq++, 50);
+  CHECK(s.cmd_stats().gap_recent_ms == 50);
+}
+
 int main() {
   std::printf("profile %s: accel ceiling %.0f rpm/s, iq slew %.1f A/ms\n", motor::kName,
               motor::kMaxAccelRpmS, motor::kIqSlewAPerMs);
   test_accel_ceiling();
   test_slew_rising();
   test_hall_gains_for_axis();
+  test_cmd_stats();
   std::printf("%s\n", g_fail ? "FAILED" : "ok");
   return g_fail ? 1 : 0;
 }

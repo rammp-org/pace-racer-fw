@@ -107,6 +107,26 @@ struct Hooks {
   std::function<float()> max_amps;
 };
 
+/// The MotorCommand stream as the board saw it, since boot: tells a late
+/// command from a lost one, and a MIB that went quiet from a network that
+/// dropped frames. Read-only bookkeeping; nothing here decides anything.
+/// Counters wrap. Gaps are arrival to arrival on this board's clock.
+struct CmdStats {
+  uint32_t received{0};         ///< MotorCommands handed to on_command()
+  uint32_t streams{0};          ///< first command, or one after kStreamBreakMs of silence
+  uint32_t gap_max_ms{0};       ///< largest gap inside a stream (breaks excluded)
+  uint32_t age_max_armed_ms{0}; ///< oldest command a tick saw while ARMED (>= kWatchdogMs: a trip)
+  uint32_t gap_recent_ms{0};    ///< largest gap in the last 10 to 20 s, breaks included
+  uint32_t gaps_half{0};        ///< gaps of at least kWatchdogMs / 2
+  uint32_t gaps_watchdog{0};    ///< gaps of at least kWatchdogMs, breaks included
+  uint32_t seq_lost{0};         ///< commands missing inside a stream (seq skipped ahead)
+  uint32_t seq_reorder{0};      ///< seq repeated or went back inside a stream
+  uint32_t watchdog_trips{0};   ///< times the command watchdog stopped or faulted the drive
+
+  /// Silence that ends a stream: after it, seq continuity is not judged.
+  static constexpr uint32_t kStreamBreakMs = 1000;
+};
+
 class Supervisor {
 public:
   explicit Supervisor(Hooks hooks, rammp::AxisId axis)
@@ -122,9 +142,19 @@ public:
   /// RTPS receive thread. Store and return.
   void on_command(const rammp::MotorCommand &c) {
     std::lock_guard<std::mutex> lk(mutex_);
+    const int64_t now_us = esp_timer_get_time();
+    note_command_locked(c, now_us);
     cmd_ = c;
-    cmd_time_us_ = esp_timer_get_time();
+    cmd_time_us_ = now_us;
     have_cmd_ = true;
+  }
+
+  /// Command-stream statistics since boot (any thread).
+  CmdStats cmd_stats() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    CmdStats s = stats_;
+    s.gap_recent_ms = std::max(gap_window_ms_, gap_prev_window_ms_);
+    return s;
   }
 
   /// RTPS receive thread. Store and return; tick() applies a new req_id.
@@ -216,11 +246,16 @@ public:
     //    master stays DISARMED; energizing it to "hold" would be the bug.
     const uint32_t age_ms = have_cmd_ ? cmd_age_ms_locked() : 0xFFFFu;
     const bool watchdog = have_cmd_ && age_ms >= motor::kWatchdogMs;
+    if (have_cmd_ && state_.state == BoardState::ARMED)
+      stats_.age_max_armed_ms = std::max(stats_.age_max_armed_ms, age_ms);
     if (watchdog && (state_.state == BoardState::ARMED || state_.state == BoardState::SAFE_STOPPING)) {
       if (state_.state == BoardState::ARMED)
         begin_safe_stop_locked(m);
+      if (!watchdog_pending_)
+        stats_.watchdog_trips++;
       watchdog_pending_ = true;
     } else if (watchdog && state_.state == BoardState::HOLDING) {
+      stats_.watchdog_trips++;
       enter_fault_locked(FaultCode::WATCHDOG, /*holding=*/true);
     }
 
@@ -292,13 +327,19 @@ public:
     }
 
     // 6. Telemetry.
+    const int64_t now_us = esp_timer_get_time();
+    if (now_us - gap_window_start_us_ >= kGapWindowUs) {
+      gap_window_start_us_ = now_us;
+      gap_prev_window_ms_ = gap_window_ms_;
+      gap_window_ms_ = 0;
+    }
     state_.seq++;
     state_.last_cmd_seq = have_cmd_ ? cmd_.seq : 0;
     state_.cmd_age_ms = (uint16_t)std::min<uint32_t>(age_ms, 0xFFFFu);
     state_.fault_code = fault_;
     state_.clear_fault_ack = clear_ack_;
     state_.drv_status = m.drv_status;
-    state_.uptime_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    state_.uptime_ms = (uint32_t)(now_us / 1000);
     state_.position = m.position_rad;
     state_.velocity = m.velocity_rad_s;
     state_.torque_est = motor::kKt * m.iq;
@@ -331,6 +372,32 @@ public:
   }
 
 private:
+  /// Bookkeeping for one arriving command, before it replaces cmd_.
+  void note_command_locked(const rammp::MotorCommand &c, int64_t now_us) {
+    stats_.received++;
+    if (!have_cmd_) {
+      stats_.streams++;
+      return;
+    }
+    const int64_t dt = now_us - cmd_time_us_;
+    const uint32_t gap = dt < 0 ? 0u : (uint32_t)std::min<int64_t>(dt / 1000, 0xFFFFFFFF);
+    gap_window_ms_ = std::max(gap_window_ms_, gap);
+    if (gap >= motor::kWatchdogMs / 2)
+      stats_.gaps_half++;
+    if (gap >= motor::kWatchdogMs)
+      stats_.gaps_watchdog++;
+    if (gap >= CmdStats::kStreamBreakMs) {
+      stats_.streams++; // a MIB that restarted begins its seq again: not a loss
+      return;
+    }
+    stats_.gap_max_ms = std::max(stats_.gap_max_ms, gap);
+    const uint8_t step = (uint8_t)(c.seq - cmd_.seq); // seq is +1 per message, wraps
+    if (step == 0 || step > 128)
+      stats_.seq_reorder++;
+    else
+      stats_.seq_lost += step - 1u;
+  }
+
   uint32_t cmd_age_ms_locked() const {
     const int64_t dt = esp_timer_get_time() - cmd_time_us_;
     return dt < 0 ? 0u : (uint32_t)std::min<int64_t>(dt / 1000, 0xFFFFFFFF);
@@ -486,6 +553,11 @@ private:
   float hold_deg_{0};
   float safe_stop_ramp_{motor::kSafeStopRampRpmS};
   float safe_stop_cap_{motor::kHoldAmps};
+  CmdStats stats_{};
+  static constexpr int64_t kGapWindowUs = 10 * 1000 * 1000;
+  int64_t gap_window_start_us_{0};
+  uint32_t gap_window_ms_{0};              ///< largest gap in the window being filled
+  uint32_t gap_prev_window_ms_{0};         ///< and in the one before it
   float heat_{0};                          ///< A^2*s above kContAmps^2 (D39)
   float peak_cap_amps_{motor::kMaxAmps};   ///< ceiling the budget allows now
   int64_t last_budget_us_{0};
