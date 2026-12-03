@@ -526,7 +526,7 @@ private:
     uint32_t recent = 1;
     for (const int64_t t : soft_starts_)
       if (now_us - t < (int64_t)motor::kSoftFlapWindowMs * 1000)
-        recent++;
+        recent++; // cppcheck-suppress useStlAlgorithm ; 5 entries; source as flashed (fw 0.4.23)
     soft_starts_[soft_starts_next_] = now_us;
     soft_starts_next_ = (soft_starts_next_ + 1) % soft_starts_.size();
     if (recent > motor::kSoftFlapMax)
