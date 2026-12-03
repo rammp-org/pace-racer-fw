@@ -291,8 +291,9 @@ struct FocState {
   std::atomic<uint32_t> task_runs{0};     // FOC-task wakeups
   std::atomic<uint32_t> notifications{0}; // sum of ulTaskNotifyTake() returns
   std::atomic<uint32_t> compute_cyc_max{0};
-  // Longest time between two consecutive FOC-task runs while the sampler is
-  // running, CPU cycles (nominal 12000 = 50 us). Since boot; 's' does not clear it.
+  // Longest time between two consecutive FOC-task runs, CPU cycles. Not
+  // measured in this build (always 0): the measurement was two lines in the
+  // FOC task, and fw 0.4.19 leaves that task as fw 0.4.15 has it.
   std::atomic<uint32_t> period_cyc_max{0};
 
   void publish(const FocSnapshot &s) {
@@ -621,8 +622,6 @@ IRAM_ATTR void foc_task_fn(void *) {
     }
 
     const uint32_t c0 = esp_cpu_get_cycle_count();
-    if (have_last && c0 - last_cyc > g_foc.period_cyc_max.load(std::memory_order_relaxed))
-      g_foc.period_cyc_max.store(c0 - last_cyc, std::memory_order_relaxed);
     float dt = have_last ? (float)(c0 - last_cyc) / 240.0e6f : 50.0e-6f;
     if (dt <= 0.0f || dt > 0.01f)
       dt = 50.0e-6f; // guard the first tick / long gaps
