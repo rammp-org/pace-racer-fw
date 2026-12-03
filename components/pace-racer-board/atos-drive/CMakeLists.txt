@@ -18,6 +18,5 @@ set(
 project(pace_racer_atos_drive)
 
 include(cmake/espp_rtps_espp_peers_only.cmake)
-include(cmake/espp_rtps_receive_buffer.cmake)
 
 set(CMAKE_CXX_STANDARD 20)

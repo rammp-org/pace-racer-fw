@@ -119,9 +119,16 @@ CONFIG_RTPS_SPDP_WRITER_STACKSIZE=6144
 # The other RTPS tasks (D50). CONFIG_RTPS_THREAD_POOL_READER_STACKSIZE sizes
 # both the receive workers and the reactor; it stays at espp's 8192 B for the
 # workers, which run the reader callbacks. The reactor, which only select()s,
-# gets 4096 B through the participant's Config::tasks (atos_link.hpp). The
-# per-datagram receive buffer (8 KB in espp, no Kconfig) is cut to 1472 B by
-# cmake/espp_rtps_receive_buffer.cmake. 'atos' prints each task's unused stack.
+# gets 4096 B through the participant's Config::tasks (atos_link.hpp). 'atos'
+# prints each task's unused stack.
+#
+# The receive buffer: 1472 B, the most one Ethernet frame carries, since lwIP
+# here does not reassemble fragments. espp/rtps 1.5.0 keeps one such buffer per
+# receive worker and no longer allocates one per datagram (esp-cpp/espp#970);
+# before 1.5.0 cmake/espp_rtps_receive_buffer.cmake patched the size in. 0
+# (automatic) gives the same 1472 with reassembly off; it is set so that a
+# change of the lwIP option cannot change it.
+CONFIG_RTPS_RECEIVE_BUFFER_SIZE=1472
 
 # Task watchdog that reboots (D48). The default only prints, from an ISR
 # straight to UART0, which a sealed wheel has no cable on: a task that starves

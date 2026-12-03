@@ -15,7 +15,6 @@ encoder commutation, guards and console are the parent's. Added:
 | `main/link_watch.hpp` | when to rebuild the participant because MotorCommands stopped (D47) |
 | `main/net_watch.hpp` | when the board's own network is dead: receive silence, a stalled tcpip thread or link task (D48) |
 | `main/net_monitor.hpp` | the network watchdog's task: counts received frames, probes, restarts the driver or reboots, leaves a breadcrumb (D48) |
-| `cmake/espp_rtps_receive_buffer.cmake` | builds espp/rtps with a 1472 B per-datagram receive buffer instead of 8 KB (D50) |
 | `main/drive_supervisor.hpp` | the state machine, watchdog, limits, and the MotorCommand -> FOC mapping |
 | `main/hall_drive.hpp` | hall commutation; the speed for the loop comes from a 5 Hz tracking loop on the step count |
 | `main/atos_drive.cpp` | the parent app plus hooks, the supervisor task, feedback guards, and the ATOS console commands |
@@ -178,11 +177,14 @@ waits until the heap has a block for the 28.7 KB `rtps::Domain` and 16 KB
 free over what the last participant took (checked once a second while it
 waits).
 
-espp/rtps receives every datagram into a buffer it allocates per receive.
-espp sizes it at 8 KB; `cmake/espp_rtps_receive_buffer.cmake` cuts it to
-1472 B, the most one Ethernet frame can carry, since lwIP here does not
-reassemble fragments. The participant's reactor task runs on a 4096 B stack
-instead of espp's 8192 B. Both give heap back for the watchdog below (D50).
+espp/rtps receives into a 1472 B buffer, the most one Ethernet frame can
+carry, since lwIP here does not reassemble fragments
+(`CONFIG_RTPS_RECEIVE_BUFFER_SIZE`). Since espp 1.5.0 (fw 0.4.17) the socket
+reactor keeps one such buffer per receive worker; before that espp allocated
+one for every datagram, 8 KB until D50 patched it to 1472 B, and a failed
+allocation aborted the firmware: pace-racer-fw#31, and the stress run of
+2026-12-02. The participant's reactor task runs on a 4096 B stack instead of
+espp's 8192 B (D50).
 `atos` prints how much of each RTPS task's stack, and `netwd`'s, was never
 used (`stack unused ...`).
 
