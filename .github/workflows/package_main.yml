@@ -13,6 +13,17 @@ env:
   IDF_VERSION: 'v6.0'
   IDF_COMPONENT_MANAGER: "1" # whether to enable the component manager or not
   FLASH_TOTAL_OVERRIDE: '4000000' # number of bytes of total flash (for percentage calculations)
+  # ccache 4.9.1 in the ESP-IDF image skips every IDF v6 compile ("bad compiler
+  # arguments": it looks for -specs=picolibc.specs in the build directory, where GCC does
+  # not). ccache 4.12 fixed that, so CI mounts this static build over the image's own.
+  CCACHE_VERSION: '4.14.4'
+  CCACHE_SHA256: 'fd8e69ccb112308b60e4d2af96dab4f862f92118d115a10510bd6bfd8f52285b'
+  # Docker arguments for esp-idf-ci-action: that ccache and its cache directory, under the
+  # runner's temp directory. The action pastes them into a bash script, which expands
+  # $RUNNER_TEMP.
+  IDF_CACHE_DOCKER_ARGS: >-
+    -v $RUNNER_TEMP/ccache-bin/ccache:/usr/bin/ccache:ro
+    -v $RUNNER_TEMP/ccache:/ccache -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=500M
 
 jobs:
   build:
@@ -32,12 +43,30 @@ jobs:
       with:
         fetch-depth: 0
 
+    - name: Get ccache ${{ env.CCACHE_VERSION }}
+      run: |
+        curl -fsSL -o "$RUNNER_TEMP/ccache.tar.xz" "https://github.com/ccache/ccache/releases/download/v${CCACHE_VERSION}/ccache-${CCACHE_VERSION}-linux-x86_64-musl-static.tar.xz"
+        echo "${CCACHE_SHA256}  $RUNNER_TEMP/ccache.tar.xz" | sha256sum --check -
+        mkdir -p "$RUNNER_TEMP/ccache-bin"
+        tar -xJf "$RUNNER_TEMP/ccache.tar.xz" -C "$RUNNER_TEMP/ccache-bin" --strip-components=1 --wildcards '*/ccache'
+
+    # The same compiler cache as build.yml's build-main. Saved from main, it is the one
+    # every new PR starts from (a PR's own caches stay in that PR's scope).
+    - name: Compiler cache
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/ccache
+        key: ccache-${{ env.IDF_TARGET }}-${{ env.IDF_VERSION }}-main-${{ github.run_id }}
+        restore-keys: ccache-${{ env.IDF_TARGET }}-${{ env.IDF_VERSION }}-main-
+
     - name: Build Main Code
       uses: espressif/esp-idf-ci-action@v1
       with:
         esp_idf_version: ${{ env.IDF_VERSION }}
         path: '.'
         target: ${{ env.IDF_TARGET }}
+        extra_docker_args: ${{ env.IDF_CACHE_DOCKER_ARGS }}
+        command: ccache --zero-stats && idf.py build && ccache --show-stats --verbose
 
     - name: Upload Build Outputs
       uses: actions/upload-artifact@v4
