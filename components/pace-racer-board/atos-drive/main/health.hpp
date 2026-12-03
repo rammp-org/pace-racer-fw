@@ -137,6 +137,7 @@ struct Health {
   // Supervisor.
   int state{0}, mode{0}, fault{0};
   uint32_t cmd_age_ms{0};
+  uint32_t tick_gap_max_ms{0}; ///< longest time between two supervisor ticks (10 nominal)
   // Current sampler (ISR) and FOC task. Totals since boot.
   bool sampler_enabled{false};
   uint32_t samples{0}, late{0};
@@ -162,8 +163,10 @@ inline std::string health_json(const Health &h) {
           ",\"boot\":{\"reason\":\"%.12s\",\"boots\":%" PRIu32 ",\"sw\":%" PRIu32
           ",\"panic\":%" PRIu32 ",\"wdt\":%" PRIu32 ",\"brownout\":%" PRIu32 "}",
           h.reset_reason, h.boots, h.resets_sw, h.resets_panic, h.resets_wdt, h.resets_brownout);
-  appendf(s, ",\"drive\":{\"state\":%d,\"mode\":%d,\"fault\":%d,\"cmd_age_ms\":%" PRIu32 "}",
-          h.state, h.mode, h.fault, h.cmd_age_ms);
+  appendf(s,
+          ",\"drive\":{\"state\":%d,\"mode\":%d,\"fault\":%d,\"cmd_age_ms\":%" PRIu32
+          ",\"tick_gap_max_ms\":%" PRIu32 "}",
+          h.state, h.mode, h.fault, h.cmd_age_ms, h.tick_gap_max_ms);
   appendf(s,
           ",\"sampler\":{\"en\":%d,\"n\":%" PRIu32 ",\"late\":%" PRIu32 ",\"isr_max_us\":%" PRIu32
           ",\"foc_runs\":%" PRIu32 ",\"foc_notes\":%" PRIu32,

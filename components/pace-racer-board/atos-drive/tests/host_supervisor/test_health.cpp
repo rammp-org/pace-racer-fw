@@ -78,7 +78,7 @@ static void test_health() {
   h.reset_reason = "TASK_WDT_LONGER";
   h.boots = h.resets_sw = h.resets_panic = h.resets_wdt = h.resets_brownout = big;
   h.state = h.mode = h.fault = -2147483647 - 1;
-  h.cmd_age_ms = big;
+  h.cmd_age_ms = h.tick_gap_max_ms = big;
   h.sampler_enabled = true;
   h.samples = h.late = h.isr_max_us = h.foc_runs = h.foc_notifications = big;
   h.foc_compute_max_us = h.foc_period_max_us = big;

@@ -201,6 +201,7 @@ static void test_cmd_stats() {
   send(12, 50);
   st = s.cmd_stats();
   CHECK(st.received == 3 && st.gap_max_ms == 50 && st.seq_lost == 0 && st.seq_reorder == 0);
+  CHECK(st.tick_gap_max_ms == 50); // this test ticks once per command
   CHECK(st.gaps_half == 0 && st.gaps_watchdog == 0 && st.age_max_armed_ms == 0);
 
   // Two commands lost on the way: seq skips 13 and 14, the gap is 150 ms.

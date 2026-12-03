@@ -122,6 +122,7 @@ struct CmdStats {
   uint32_t seq_lost{0};         ///< commands missing inside a stream (seq skipped ahead)
   uint32_t seq_reorder{0};      ///< seq repeated or went back inside a stream
   uint32_t watchdog_trips{0};   ///< times the command watchdog stopped or faulted the drive
+  uint32_t tick_gap_max_ms{0};  ///< longest time between two supervisor ticks (10 nominal)
 
   /// Silence that ends a stream: after it, seq continuity is not judged.
   static constexpr uint32_t kStreamBreakMs = 1000;
@@ -328,6 +329,12 @@ public:
 
     // 6. Telemetry.
     const int64_t now_us = esp_timer_get_time();
+    // How long this task went without completing a tick: everything the
+    // supervisor decides, the command watchdog included, waits that long.
+    if (last_tick_us_ != 0)
+      stats_.tick_gap_max_ms =
+          std::max(stats_.tick_gap_max_ms, (uint32_t)((now_us - last_tick_us_) / 1000));
+    last_tick_us_ = now_us;
     if (now_us - gap_window_start_us_ >= kGapWindowUs) {
       gap_window_start_us_ = now_us;
       gap_prev_window_ms_ = gap_window_ms_;
@@ -556,6 +563,7 @@ private:
   CmdStats stats_{};
   static constexpr int64_t kGapWindowUs = 10 * 1000 * 1000;
   int64_t gap_window_start_us_{0};
+  int64_t last_tick_us_{0};
   uint32_t gap_window_ms_{0};              ///< largest gap in the window being filled
   uint32_t gap_prev_window_ms_{0};         ///< and in the one before it
   float heat_{0};                          ///< A^2*s above kContAmps^2 (D39)

@@ -1418,6 +1418,7 @@ std::string health_report(std::string_view what) {
       h.fault = (int)st.fault_code;
       h.cmd_age_ms = st.cmd_age_ms;
       const auto cs = g_sup->cmd_stats();
+      h.tick_gap_max_ms = cs.tick_gap_max_ms;
       h.cmd_received = cs.received;
       h.cmd_streams = cs.streams;
       h.gap_max_ms = cs.gap_max_ms;
