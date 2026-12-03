@@ -2,6 +2,8 @@
 
 Datagram floods against both hub20 drive wheels of the Gen 1.5 chair, 03:04 to 03:15 EST. New firmware: fw 0.4.20, `v0.1.0-65-g59a8236`, on drive_left from 03:03:11. drive_right stayed on fw 0.4.15, `v0.1.0-44-g462b152`, as the control, and was flashed to 0.4.20 at 03:15:48 after the tests. Nothing moved: both wheels were DISARMED throughout and no motor command asked for motion.
 
+**Read with `../run-20261203-final-suite/`.** This run flooded the two wheels only, with one wheel on the new firmware, and that wheel took no reset. Five hours later, with both wheels on 0.4.20 and the MIB and HMI flooded at the same time, drive_right took a task-watchdog reset in the 1000 a second, 1400 B stage. The budget stops the reset for floods of 200 B frames; it has not been shown to stop it for large frames.
+
 All times are the chair Jetson's clock, EST. The Jetson sent the floods and ran the logger of `../run-20261203-console-ring/`: `PACE?` to each wheel on udp :5556 every 10 s, a ping every second, one console session per wheel every 120 s. A second poll asked drive_left for `PACE?health` and `PACE?net` every 5 s.
 
 ![Floods, resets and command gaps](flood_resets.png)
@@ -52,7 +54,7 @@ After the floods (`after_floods.csv`), both wheels on 0.4.20, 03:16:49 to 08:00:
 | drive_left | 0 | 1,703 of 1,703 | 0 of 17,037 | 142 of 142 | 26,136 B, 26,136 B | 0 of 6 | 2.03 s |
 | drive_right | 0 | 1,703 of 1,703 | 0 of 17,037 | 142 of 142 | 30,200 B, 30,200 B | 0 of 6 | 2.01 s |
 
-The chair stood still in that time and nothing but its own traffic and the logger reached the wheels.
+The chair stood still in that time and nothing but its own traffic and the logger reached the wheels. The copy of the log this was cut from ends at 08:00:29. At 08:07:50 drive_left reset with a PANIC, within 2 s of its first `PACE?stacks` query (D53 in `docs/ATOS_MOTOR_API.md`).
 
 ## How the numbers are derived
 
