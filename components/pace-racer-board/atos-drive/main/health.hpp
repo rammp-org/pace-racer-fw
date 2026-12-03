@@ -161,6 +161,12 @@ struct Health {
   // The ethernet console's stdout ring (log_ring.hpp), since boot: bytes a
   // connected client did not get, and the most ever waiting (of 4096).
   uint32_t log_dropped{0}, log_peak{0};
+  // Flight recorder (boot_record.hpp), from its open at boot: this boot's
+  // sequence number, boots since the last power-on, earlier boots in the ring
+  // that stopped before RTPS, and the newest of those.
+  bool rec_on{false};
+  uint32_t rec_seq{0}, rec_since_power_on{0}, rec_incomplete{0}, rec_last_incomplete_seq{0};
+  const char *rec_last_incomplete{"none"};
 };
 
 inline std::string health_json(const Health &h) {
@@ -199,6 +205,12 @@ inline std::string health_json(const Health &h) {
           ",\"soft\":%" PRIu32 ",\"recovered\":%" PRIu32 ",\"hard\":%" PRIu32
           ",\"soft_max_ms\":%" PRIu32 ",\"soft_now\":%d}",
           h.soft_timeouts, h.soft_recoveries, h.hard_faults, h.soft_max_ms, h.soft_now ? 1 : 0);
+  appendf(s,
+          ",\"rec\":{\"on\":%d,\"seq\":%" PRIu32 ",\"since_power_on\":%" PRIu32
+          ",\"incomplete\":%" PRIu32
+          ",\"last_incomplete\":\"%.10s\",\"last_incomplete_seq\":%" PRIu32 "}",
+          h.rec_on ? 1 : 0, h.rec_seq, h.rec_since_power_on, h.rec_incomplete,
+          h.rec_last_incomplete, h.rec_last_incomplete_seq);
   appendf(s,
           ",\"console\":{\"csv_quiet\":%d,\"uart_waits\":%d,\"uart_dropped\":%" PRIu32
           ",\"log_dropped\":%" PRIu32 ",\"log_peak\":%" PRIu32 "}}",
