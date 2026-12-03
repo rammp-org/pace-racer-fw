@@ -165,7 +165,9 @@ MIB that is simply off costs one rebuild a minute or so. Each rebuild logs one
 `atos: no MotorCommand for ...; RTPS rebuild #n` line; the count is
 `rebuilds=` in `atos` and `rtps_rebuilds` in the ethernet info and the PACE?
 reply. It holds off while free internal heap is under 16 KB, and a bring-up
-waits until the heap has a block for the 28.7 KB `rtps::Domain`.
+waits until the heap has a block for the 28.7 KB `rtps::Domain` and 16 KB
+free over what the last participant took (checked once a second while it
+waits).
 
 espp/rtps receives every datagram into a buffer it allocates per receive.
 espp sizes it at 8 KB; `cmake/espp_rtps_receive_buffer.cmake` cuts it to

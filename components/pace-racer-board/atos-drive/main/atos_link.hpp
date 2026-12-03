@@ -129,6 +129,19 @@ template struct EngineBorrower<&espp::RtpsParticipant::participant_>;
 /// (with the participant up; the board idles near 34 KB, D46) something else is
 /// eating the heap, or rebuilds are leaking, and the backstop waits.
 inline constexpr size_t kRebuildMinFreeBytes = 16 * 1024;
+/// Free internal heap a bring-up must leave over what the last participant
+/// measured (R9). That measure is the difference in free heap across a
+/// teardown, which undercounts what the bring-up peaks at (discovery arrives
+/// while it allocates, and the receive path takes a 1472 B buffer per
+/// datagram), and a failed `new` in there aborts: exceptions are off. 4 KB
+/// was the margin when both chair wheels panicked on 2026-12-02. About 130 KB
+/// is free with the participant down and it took about 80 KB, so 16 KB costs
+/// nothing in normal use.
+inline constexpr size_t kBringUpMarginBytes = 16 * 1024;
+/// While the heap cannot take a participant, look again this often. The check
+/// walks the heap for its largest block with interrupts masked on this core,
+/// and the link task ticks at 50 Hz.
+inline constexpr uint32_t kHeapRecheckMs = 1000;
 
 class Link {
 public:
@@ -258,6 +271,8 @@ private:
       if (suspended_.load() || ip.empty() || cfg_.axis == rammp::AxisId::UNASSIGNED) {
         want_up_ = false;
         retry_pending_ = false;
+      } else if (heap_wait_logged_ && now_ms() - heap_checked_ms_ < kHeapRecheckMs) {
+        // Checked less than a second ago and it did not fit: not yet.
       } else if (heap_fits_participant()) {
         want_up_ = false;
         heap_wait_logged_ = false;
@@ -269,13 +284,16 @@ private:
           retry_from_ms_ = now_ms();
         }
         next = std::chrono::steady_clock::now();
-      } else if (!heap_wait_logged_) {
-        heap_wait_logged_ = true;
-        logger_->warn("atos: RTPS stays down until the heap can hold it (free {} largest {}; "
-                      "needs free {} + 4096 and a {} B block)",
-                      heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), participant_bytes_,
-                      sizeof(rtps::Domain) + 256);
+      } else {
+        heap_checked_ms_ = now_ms();
+        if (!heap_wait_logged_) {
+          heap_wait_logged_ = true;
+          logger_->warn("atos: RTPS stays down until the heap can hold it (free {} largest {}; "
+                        "needs free {} + {} and a {} B block)",
+                        heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), participant_bytes_,
+                        kBringUpMarginBytes, sizeof(rtps::Domain) + 256);
+        }
       }
     }
     watch_silence(now_ms());
@@ -373,7 +391,7 @@ private:
   /// time it was torn down (0 = not measured yet, only the Domain is checked).
   bool heap_fits_participant() const {
     return heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) >= sizeof(rtps::Domain) + 256 &&
-           heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= participant_bytes_ + 4096;
+           heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= participant_bytes_ + kBringUpMarginBytes;
   }
 
   bool bring_up(const std::string &ip) {
@@ -509,6 +527,7 @@ private:
   bool want_up_{false};                 ///< bring the participant up when the hold and the heap allow
   bool heap_wait_logged_{false};
   size_t participant_bytes_{0};         ///< heap the last teardown freed
+  uint32_t heap_checked_ms_{0};         ///< when the heap last failed the bring-up check
   bool retry_pending_{false};           ///< a bring-up failed: wait 5 s before the next
   uint32_t retry_from_ms_{0};
   linkwatch::Watch watch_;
