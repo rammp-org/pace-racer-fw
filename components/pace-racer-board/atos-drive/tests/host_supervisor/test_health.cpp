@@ -112,6 +112,7 @@ static void test_net() {
   n.id = worst_identity();
   n.link = n.lease = true;
   n.rx = n.rx_unicast = n.tx = n.tx_errors = n.silent_ms = n.probes = n.eth_restarts = big;
+  n.rx_shed = big;
   n.streak = big;
   n.cause = "link_task_stalled_xx";
   n.w5500 = worst_regs();
@@ -127,7 +128,7 @@ static void test_net() {
   std::printf("  net worst case %zu B\n", s.size());
   CHECK(well_formed(s));
   CHECK(s.size() <= health::kMaxReplyBytes);
-  for (const char *key : {"\"reply\":\"net\"", "\"rx_uni\":", "\"tx_err\":", "\"w5500\":{",
+  for (const char *key : {"\"reply\":\"net\"", "\"rx_uni\":", "\"rx_shed\":", "\"tx_err\":", "\"w5500\":{",
                           "\"last_net_reset_w5500\":{", "\"shar\":\"ffffffffffff\"", "\"rtps\":{",
                           "\"participants\":", "\"cmd_writers\":", "\"unexpected_sn\":"})
     CHECK(has(s, key));

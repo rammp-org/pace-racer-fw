@@ -5,7 +5,9 @@
 // in RTC memory that the next boot reports.
 //
 //   rx_frames    a counting hook on the esp_eth input path: every frame the
-//                W5500 driver hands to esp_netif passes through it.
+//                W5500 driver hands to esp_netif passes through it. The same
+//                hook holds the receive budget (netwatch::RxBudget): frames
+//                over it are counted, dropped and reported as rx_shed.
 //   tcpip_beats  a callback posted to lwIP's tcpip thread each tick.
 //   link_ticks   AtosLink's tick count (atoslink::Counters::ticks).
 //
@@ -41,6 +43,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -185,6 +188,7 @@ public:
 
   uint32_t rx_frames() const { return s_rx_frames.load(std::memory_order_relaxed); }
   uint32_t rx_unicast() const { return s_rx_unicast.load(std::memory_order_relaxed); }
+  uint32_t rx_shed() const { return s_rx_shed.load(std::memory_order_relaxed); }
   uint32_t tx_frames() const { return s_tx_frames.load(std::memory_order_relaxed); }
   uint32_t tx_errors() const { return s_tx_errors.load(std::memory_order_relaxed); }
   uint32_t tcpip_beats() const { return s_tcpip_beats.load(std::memory_order_relaxed); }
@@ -195,6 +199,7 @@ public:
     n.lease = cfg_.has_ip ? cfg_.has_ip() : false;
     n.rx = rx_frames();
     n.rx_unicast = rx_unicast();
+    n.rx_shed = rx_shed();
     n.tx = tx_frames();
     n.tx_errors = tx_errors();
     n.silent_ms = silent_ms_.load();
@@ -238,6 +243,26 @@ private:
     s_rx_frames.fetch_add(1, std::memory_order_relaxed);
     if (length >= sizeof(s_mac) && std::memcmp(buffer, s_mac, sizeof(s_mac)) == 0)
       s_rx_unicast.fetch_add(1, std::memory_order_relaxed);
+    // The receive budget (netwatch::RxBudget): a frame over it stops here.
+    // Counted above all the same, so a flood is not silence to the watchdog.
+    // The MIB's frames always go on (IPv4 by source address, offset 26; ARP by
+    // sender address, offset 28): they carry MotorCommand. The buffer is the
+    // driver's malloc and would be freed by the netif glue; here by us. Then
+    // one tick asleep: this is the driver's receive task, whose loop does not
+    // block while the chip holds another frame, and while it sleeps the W5500
+    // buffers, and past 16 KB drops, what keeps arriving.
+    bool from_mib = false;
+    if (const uint32_t mib = s_mib_ip.load(std::memory_order_relaxed); mib != 0 && length >= 34) {
+      const uint16_t type = (uint16_t)(buffer[12] << 8 | buffer[13]);
+      const uint8_t *from = type == 0x0800 ? buffer + 26 : type == 0x0806 ? buffer + 28 : nullptr;
+      from_mib = from && std::memcmp(from, &mib, sizeof(mib)) == 0;
+    }
+    if (!from_mib && !s_budget.take(pdTICKS_TO_MS(xTaskGetTickCount()))) {
+      s_rx_shed.fetch_add(1, std::memory_order_relaxed);
+      free(buffer);
+      vTaskDelay(1);
+      return ESP_OK;
+    }
     return esp_netif_receive(static_cast<esp_netif_t *>(priv), buffer, length, nullptr);
   }
 
@@ -252,6 +277,14 @@ private:
       s_linkoutput = n->linkoutput;
       n->linkoutput = &Monitor::count_output;
     }
+    // The MIB's address for the receive budget: the DHCP server, the host
+    // probe() asks first. None without DHCP state, and then every frame goes
+    // through the budget.
+    uint32_t mib = 0;
+    if (n)
+      if (const struct dhcp *d = netif_dhcp_data(n); d && !ip_addr_isany(&d->server_ip_addr))
+        mib = ip_2_ip4(&d->server_ip_addr)->addr;
+    s_mib_ip.store(mib, std::memory_order_relaxed);
   }
 
   static err_t count_output(struct netif *n, struct pbuf *p) {
@@ -495,6 +528,11 @@ private:
   static inline std::atomic<uint32_t> s_tx_frames{0};
   static inline std::atomic<uint32_t> s_tx_errors{0};
   static inline std::atomic<uint32_t> s_tcpip_beats{0};
+  static inline std::atomic<uint32_t> s_rx_shed{0}; ///< frames over the receive budget, dropped
+  /// The MIB's IPv4 address as it is on the wire, 0 = not known; set on the
+  /// tcpip thread, read by the driver's receive task.
+  static inline std::atomic<uint32_t> s_mib_ip{0};
+  static inline netwatch::RxBudget s_budget; ///< the driver's receive task only
   static inline uint8_t s_mac[6] =
       {}; ///< this board's ethernet MAC; set before the hook is installed
   static inline netif_linkoutput_fn s_linkoutput{nullptr}; ///< lwIP's own; tcpip thread only

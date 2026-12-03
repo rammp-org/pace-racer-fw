@@ -204,6 +204,7 @@ struct Net {
   bool link{false}, lease{false};
   uint32_t rx{0};         ///< frames the W5500 driver handed to the stack
   uint32_t rx_unicast{0}; ///< of those, addressed to this board's MAC
+  uint32_t rx_shed{0};    ///< of those, dropped before the stack: over the receive budget
   uint32_t tx{0};         ///< frames lwIP handed to the driver that it took
   uint32_t tx_errors{0};  ///< frames the driver refused or timed out on
   uint32_t silent_ms{0}, probes{0}, eth_restarts{0}, streak{0};
@@ -228,8 +229,8 @@ inline std::string net_json(const Net &n) {
   append_identity(s, "net", n.id);
   appendf(s,
           ",\"net\":{\"link\":%d,\"lease\":%d,\"rx\":%" PRIu32 ",\"rx_uni\":%" PRIu32
-          ",\"tx\":%" PRIu32 ",\"tx_err\":%" PRIu32,
-          n.link ? 1 : 0, n.lease ? 1 : 0, n.rx, n.rx_unicast, n.tx, n.tx_errors);
+          ",\"rx_shed\":%" PRIu32 ",\"tx\":%" PRIu32 ",\"tx_err\":%" PRIu32,
+          n.link ? 1 : 0, n.lease ? 1 : 0, n.rx, n.rx_unicast, n.rx_shed, n.tx, n.tx_errors);
   appendf(s,
           ",\"silent_ms\":%" PRIu32 ",\"probes\":%" PRIu32 ",\"eth_restarts\":%" PRIu32
           ",\"streak\":%" PRIu32 ",\"cause\":\"%.20s\"}",

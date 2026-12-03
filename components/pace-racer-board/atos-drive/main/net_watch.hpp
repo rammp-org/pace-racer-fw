@@ -39,6 +39,7 @@
 //    drive_stopped is true (linkwatch::drive_stopped). With the network dead
 //    the 200 ms command watchdog has already stopped an ARMED drive.
 
+#include <algorithm>
 #include <cstdint>
 
 namespace netwatch {
@@ -203,6 +204,60 @@ private:
   uint32_t eth_restarts_{0};
   uint32_t probes_{0};
   Cause cause_{Cause::NONE};
+};
+
+/// How many received frames a second go on to the IP stack.
+///
+/// On 2026-12-02 a flood of 1000 junk datagrams a second at the RTPS port
+/// reset drive_right through the task watchdog: for 10 s core 0 always had a
+/// task above idle priority to run (wheel-coredumps.md, section 5). Every
+/// frame costs the driver's SPI read, lwIP, the RTPS reactor, a worker and
+/// the parser, and none of them ever waits for the others to finish. Lowering
+/// a priority does not help: the idle task runs only when nothing else on its
+/// core is ready, whatever the others' priorities, so the load itself has to
+/// stop arriving.
+///
+/// A token bucket in the driver's receive task, before the stack sees the
+/// frame: per_s frames a second with a burst of `burst`. A frame over that is
+/// dropped there, where it has cost one SPI read and nothing else, and the
+/// caller then sleeps one tick, so under a flood the receive task handles at
+/// most one frame a tick and the W5500 drops what its own buffer cannot hold.
+/// Frames from the MIB do not go through the bucket (the caller's choice):
+/// they carry the drive's commands.
+///
+/// The wheels received 39 frames a second (median) and at most 95, MIB
+/// included, over 153 soak samples on the chair before the stress run, so 250
+/// a second is not reached by the chair's own traffic.
+class RxBudget {
+public:
+  struct Policy {
+    uint32_t per_s{250};
+    uint32_t burst{250};
+  };
+
+  RxBudget() = default;
+  explicit RxBudget(const Policy &p)
+      : p_(p)
+      , credit_(p.burst * kUnit) {}
+
+  /// One frame at now_ms (any clock that counts ms and wraps). True = it may
+  /// go on, false = over the budget.
+  bool take(uint32_t now_ms) {
+    // An idle minute fills any bucket; clamped so the product below fits.
+    const uint32_t dt = std::min<uint32_t>(now_ms - last_ms_, 60000);
+    last_ms_ = now_ms;
+    credit_ = std::min<uint64_t>((uint64_t)credit_ + (uint64_t)dt * p_.per_s, p_.burst * kUnit);
+    if (credit_ < kUnit)
+      return false;
+    credit_ -= kUnit;
+    return true;
+  }
+
+private:
+  static constexpr uint32_t kUnit = 1000; ///< credit is in 1/1000 frame: per_s credit per ms
+  Policy p_{};
+  uint32_t credit_{Policy{}.burst * kUnit};
+  uint32_t last_ms_{0};
 };
 
 } // namespace netwatch
