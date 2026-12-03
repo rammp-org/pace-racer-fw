@@ -117,7 +117,7 @@ echo -n 'PACE?health' | nc -u -w1 <ip> 5556  # or by hand
 
 | question | what comes back |
 | --- | --- |
-| `PACE?health` | `heap` free / min / largest block; `boot` reset reason and resets since power-on (sw, panic, wdt, brownout; RTC memory); `drive` state, mode, fault, command age, longest time between two supervisor ticks (10 ms nominal); `sampler` samples and late samples since boot, longest ISR, FOC-task runs, longest FOC computation and longest gap between two FOC runs (`foc_period_max_us`, 50 nominal); `cmd` MotorCommands received, streams, longest gap inside a stream ever and in the last 10 to 20 s, gaps over half the watchdog and over the watchdog, oldest command the drive ran on while ARMED, sequence numbers lost and reordered, watchdog trips; `console` CSV stream off, prints wait for the UART, bytes its FIFO refused |
+| `PACE?health` | `heap` free / min / largest block; `boot` reset reason and resets since power-on (sw, panic, wdt, brownout; RTC memory); `drive` state, mode, fault, command age, longest time between two supervisor ticks (10 ms nominal); `sampler` samples and late samples since boot, longest ISR, FOC-task runs, longest FOC computation, and `foc_period_max_us`, which reads 0 on fw 0.4.19 (the measurement inside the FOC task was taken out before the image went on the chair); `cmd` MotorCommands received, streams, longest gap inside a stream ever and in the last 10 to 20 s, gaps over half the watchdog and over the watchdog, oldest command the drive ran on while ARMED, sequence numbers lost and reordered, watchdog trips; `console` CSV stream off, prints wait for the UART, bytes its FIFO refused |
 | `PACE?net` | `net` link, lease, frames received, of those unicast to this board, frames sent, send errors, silence, probes, driver restarts, reboot streak, cause; `w5500` the latest register snapshot and its age; `last_net_reset_w5500` the one the last watchdog reboot left; `rtps` up, restarts, rebuilds, samples in and out, refused sends, matched endpoints, remote participants in the table and its size, writers matched to the command and tuning readers, readers matched to the state writer, the proxy pool size, espp's `sfr_unexpected_sn` and `history_overwrite_drops` |
 | `PACE?stacks` | bytes never used of every long-lived task's stack and of the five RTPS tasks (-1: no such task now) |
 
@@ -126,8 +126,8 @@ Each reply starts with `reply`, `version`, `axis`, `axis_name`, `mac`,
 counter at its largest). Firmware older than this answers all three with the
 plain `PACE?` reply, which has no `reply` key.
 
-Cost on the board. The sampler ISR is untouched. The FOC task gains one
-compare and, on a new maximum, one store per 50 us run (the period maximum);
+Cost on the board. The sampler ISR and the FOC task have no source change
+against fw 0.4.15;
 the supervisor a few integer operations per received MotorCommand, inside the
 lock it already takes; the ethernet input and output paths one counter each
 and a 6-byte compare per received frame. Everything else runs when a host asks, on the
@@ -188,7 +188,7 @@ waits).
 
 espp/rtps receives into a 1472 B buffer, the most one Ethernet frame can
 carry, since lwIP here does not reassemble fragments
-(`CONFIG_RTPS_RECEIVE_BUFFER_SIZE`). Since espp 1.5.0 (fw 0.4.17) the socket
+(`CONFIG_RTPS_RECEIVE_BUFFER_SIZE`). Since espp 1.5.0 (fw 0.4.19) the socket
 reactor keeps one such buffer per receive worker; before that espp allocated
 one for every datagram, 8 KB until D50 patched it to 1472 B, and a failed
 allocation aborted the firmware: pace-racer-fw#31, and the stress run of
