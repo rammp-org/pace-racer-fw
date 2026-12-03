@@ -153,7 +153,7 @@ struct Health {
   bool csv_quiet{false}, uart_waits{true};
   uint32_t uart_dropped{0};
   // The ethernet console's stdout ring (log_ring.hpp), since boot: bytes a
-  // connected client did not get, and the most ever waiting (of 8192).
+  // connected client did not get, and the most ever waiting (of 4096).
   uint32_t log_dropped{0}, log_peak{0};
 };
 

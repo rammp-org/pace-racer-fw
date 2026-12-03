@@ -11,8 +11,8 @@
 // 2026-12-02 has at least 505 such frames queued when a 1472 B allocation
 // failed (wheel-coredumps.md, section 4).
 //
-// Here the printing task copies its bytes into a ring the session allocated
-// once, and allocates nothing. When the ring is full the oldest bytes go: a
+// Here the printing task copies its bytes into a ring EthLink holds as a
+// member for its whole life, and allocates nothing. When the ring is full the oldest bytes go: a
 // console shows the latest output, and the count of bytes lost says so
 // (PACE?health console.log_dropped). EthLink's own task takes the bytes out
 // up to kChunk at a time and frames them in place (seal_frame), so many small

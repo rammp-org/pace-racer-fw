@@ -39,19 +39,21 @@
 // the client and the UDP responder. The dispatcher worker's send and the
 // stdout tee write to the client socket through one mutex; the stdout path is
 // non-blocking and allocates nothing: the printing task copies its bytes into
-// a ring the session allocated when the client connected (log_ring.hpp), and
-// this task frames and sends them. Logging must never stall a control loop.
+// a ring that is part of this object (log_ring.hpp), and this task frames and
+// sends them. Logging must never stall a control loop, and the printing task
+// can be lwIP's own (a W5500 transmit error is logged from tcpip): log_sink
+// only tries the ring's lock and drops the chunk, counted, if it is taken.
 //
-// What a console client costs: kLogCap + kLogFrame bytes of heap (9,229 B in
-// two blocks) from connect to disconnect, whatever is printed and however
-// slowly the client reads. A client whose socket takes nothing for 2 s
-// (SO_SNDTIMEO) is dropped at the first frame that fails, and its two blocks
-// are freed then.
+// What a console client costs: nothing that is not already there. The ring
+// (kLogCap) and the frame being sent (kLogFrame) are members, 5,133 B taken
+// once at boot with the object, whatever is printed and however slowly the
+// client reads. A client whose socket takes nothing for 2 s (SO_SNDTIMEO) is
+// dropped at the first frame that fails.
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -141,6 +143,12 @@ public:
       worker_.register_module(*coredump_service_);
     }
     worker_.serve_discovery(cfg_.product, ota_.running_app_description().version);
+    // Here, at boot, and not at the first print with a client attached: the
+    // first lock of a std::mutex is what creates it (a heap allocation in
+    // ESP-IDF's pthread layer), and that must not wait for a moment when the
+    // heap may be empty.
+    std::lock_guard<std::mutex> lk(log_mutex_);
+    log_.attach(log_buf_.data(), log_buf_.size());
     ota_guard_.set_after_abort(cfg_.after_ota_abort);
   }
 
@@ -218,20 +226,26 @@ public:
   bool client_connected() const { return client_fd_.load() >= 0; }
 
   /// stdout tee: copy a chunk into the connected client's ring. Never blocks
-  /// and never allocates; with no client the chunk is dropped, and with a full
-  /// ring the oldest bytes are (counted in log_dropped()).
+  /// and never allocates, on any task (lwIP's included): with no client the
+  /// chunk is dropped; with a full ring the oldest bytes are; and if another
+  /// task is in the ring at this instant (a memcpy of at most kLogChunk bytes)
+  /// this chunk is. The last two are counted in log_dropped().
   void log_sink(std::span<const uint8_t> bytes) {
     if (!client_connected() || bytes.empty())
       return;
-    std::lock_guard<std::mutex> lk(log_mutex_);
+    std::unique_lock<std::mutex> lk(log_mutex_, std::try_to_lock);
+    if (!lk.owns_lock()) {
+      log_busy_dropped_.fetch_add((uint32_t)bytes.size(), std::memory_order_relaxed);
+      return;
+    }
     log_.push(bytes);
   }
 
   /// stdout bytes a connected client did not get, since boot: pushed out of
-  /// the ring by newer ones, or printed in a session that got no ring.
+  /// the ring by newer ones, or printed while another task held the ring.
   uint32_t log_dropped() const {
     std::lock_guard<std::mutex> lk(log_mutex_);
-    return log_.dropped();
+    return log_.dropped() + log_busy_dropped_.load(std::memory_order_relaxed);
   }
   /// The most stdout bytes ever waiting in the ring (of kLogCap), since boot.
   uint32_t log_peak() const {
@@ -243,7 +257,7 @@ public:
 
   /// The ring: what a client that reads slowly can still be owed. An `atos`
   /// reply is 0.7 KB.
-  static constexpr size_t kLogCap = 8 * 1024;
+  static constexpr size_t kLogCap = 4 * 1024;
   /// stdout bytes per LOG frame: frame and TCP header fit one 1440 B segment.
   static constexpr size_t kLogChunk = 1024;
   static constexpr size_t kLogFrame = logring::kFrameHeader + kLogChunk + logring::kFrameCrc;
@@ -307,23 +321,11 @@ private:
     inet_ntoa_r(peer.sin_addr, ip, sizeof(ip));
     worker_.request_reset();
     parser_bytes_ = 0;
-    // The session's stdout mirror. malloc, not new: with no room the session
-    // goes on without a mirror (OTA, reset, INFO and console lines in still
-    // work) instead of ending in abort().
-    auto *ring = static_cast<uint8_t *>(std::malloc(kLogCap));
-    log_frame_ = static_cast<uint8_t *>(std::malloc(kLogFrame));
-    if (!ring || !log_frame_) {
-      std::free(ring);
-      std::free(log_frame_);
-      ring = log_frame_ = nullptr;
-    }
-    {
-      std::lock_guard<std::mutex> lk(log_mutex_);
-      log_.attach(ring, kLogCap);
-    }
+    // The session starts with an empty ring: nothing printed before the
+    // connect is replayed (close_client emptied it; log_sink keeps nothing
+    // while no client is connected).
     client_fd_.store(fd);
-    logger_.info("client {}:{} connected{}", ip, ntohs(peer.sin_port),
-                 ring ? "" : " (no heap for the stdout mirror)");
+    logger_.info("client {}:{} connected", ip, ntohs(peer.sin_port));
   }
 
   void read_client(int fd) {
@@ -345,14 +347,9 @@ private:
       ::shutdown(fd, SHUT_RDWR);
       ::close(fd);
     }
-    uint8_t *ring = nullptr;
-    {
-      std::lock_guard<std::mutex> lk(log_mutex_);
-      ring = log_.detach();
-    }
-    std::free(ring);
-    std::free(log_frame_); // this task's, or stop()'s once the task is gone
-    log_frame_ = nullptr;
+    // Forget what the session was still owed; the counters are since boot.
+    std::lock_guard<std::mutex> lk(log_mutex_);
+    log_.attach(log_buf_.data(), log_buf_.size());
   }
 
   void answer_discovery() {
@@ -402,24 +399,25 @@ private:
   }
 
   /// Send what the ring holds as LOG frames of up to kLogChunk bytes, framed
-  /// in place in the session's own buffer. At most one ring's worth per call,
+  /// in place in this object's own buffer. At most one ring's worth per call,
   /// so PACE? and a new client are served between calls however much is being
   /// printed. A send that fails or times out ends the session here: the rest
   /// of the ring is not tried, 2 s at a time, against a client that is gone.
   void flush_log() {
     if (client_lost_.exchange(false))
       close_client();
-    for (size_t sent = 0; sent < kLogCap && log_frame_;) {
+    for (size_t sent = 0; sent < kLogCap && client_connected();) {
       size_t n = 0;
       {
         std::lock_guard<std::mutex> lk(log_mutex_);
-        n = log_.pop(std::span<uint8_t>(log_frame_ + logring::kFrameHeader, kLogChunk));
+        n = log_.pop(std::span<uint8_t>(log_frame_.data() + logring::kFrameHeader, kLogChunk));
       }
       if (n == 0)
         return;
-      const size_t len = logring::seal_frame(log_frame_, n, espp::stream_frame::make_flags(true),
-                                             kConsoleModule, kConsoleLog);
-      send(std::span<const uint8_t>(log_frame_, len));
+      const size_t len =
+          logring::seal_frame(log_frame_.data(), n, espp::stream_frame::make_flags(true),
+                              kConsoleModule, kConsoleLog);
+      send(std::span<const uint8_t>(log_frame_.data(), len));
       if (client_lost_.exchange(false)) {
         close_client();
         return;
@@ -519,9 +517,11 @@ private:
   size_t parser_bytes_{0};
 
   std::mutex send_mutex_;
-  mutable std::mutex log_mutex_; ///< log_: any printing task, this task, the PACE? reply
-  logring::Ring log_;            ///< stdout for the client; its buffer lives per session
-  uint8_t *log_frame_{nullptr};  ///< the LOG frame being sent (kLogFrame bytes); this task only
+  mutable std::mutex log_mutex_; ///< log_: any printing task (try only), this task, the PACE? reply
+  logring::Ring log_;            ///< stdout for the client, in log_buf_
+  std::array<uint8_t, kLogCap> log_buf_;     ///< the ring's bytes, for the life of the object
+  std::array<uint8_t, kLogFrame> log_frame_; ///< the LOG frame being sent; this task only
+  std::atomic<uint32_t> log_busy_dropped_{0}; ///< bytes log_sink dropped on a taken lock
 };
 
 } // namespace demo
