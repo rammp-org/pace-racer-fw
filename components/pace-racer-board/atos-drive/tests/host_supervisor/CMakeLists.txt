@@ -50,3 +50,7 @@ add_test(NAME net_watch COMMAND test_net_watch)
 add_executable(test_health test_health.cpp)
 target_include_directories(test_health PRIVATE ${MAIN})
 add_test(NAME health COMMAND test_health)
+
+add_executable(test_log_ring test_log_ring.cpp)
+target_include_directories(test_log_ring PRIVATE ${MAIN})
+add_test(NAME log_ring COMMAND test_log_ring)

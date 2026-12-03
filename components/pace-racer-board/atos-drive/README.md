@@ -154,8 +154,14 @@ send `sq 1` when they connect), and once boot is over no task waits for the
 115200 baud UART. A print puts what fits into the UART's 128-byte FIFO and
 drops the rest there, counted in `console.uart_dropped`; `uq 0` goes back to
 waiting for every byte, for a bench session on the UART tap. The boot log is
-complete on the UART either way, and the USB and ethernet consoles always get
-everything.
+complete on the UART either way, and the USB console always gets everything.
+
+The ethernet console (tcp :5555) mirrors stdout through a fixed 8 KB ring that
+exists only while a client is connected (`log_ring.hpp`): 9.2 KB of heap per
+session, whatever is printed. A client that reads keeps up and gets
+everything; when the ring fills the oldest bytes go, counted in
+`console.log_dropped` (`PACE?health`), and `console.log_peak` is the most that
+ever waited. A client whose socket takes nothing for 2 s is disconnected.
 
 ## Driving it
 

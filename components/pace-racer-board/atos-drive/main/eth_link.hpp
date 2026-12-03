@@ -21,7 +21,7 @@
 //               unicast to the asker: who this board is and where to connect.
 //               "PACE?health", "PACE?net" and "PACE?stacks" get the read-only
 //               health reports instead (health.hpp), so a soak logger needs no
-//               TCP session, whose log queue costs heap.
+//               TCP session, whose stdout ring costs heap.
 //               Host-initiated on purpose: the bench switch eats board-
 //               originated multicast (see atos-bench-network), but a unicast
 //               reply to a broadcast question always gets through.
@@ -38,13 +38,21 @@
 // All socket work lives on one task: a select() loop over the listen socket,
 // the client and the UDP responder. The dispatcher worker's send and the
 // stdout tee write to the client socket through one mutex; the stdout path is
-// non-blocking (queue or drop), logging must never stall a control loop.
+// non-blocking and allocates nothing: the printing task copies its bytes into
+// a ring the session allocated when the client connected (log_ring.hpp), and
+// this task frames and sends them. Logging must never stall a control loop.
+//
+// What a console client costs: kLogCap + kLogFrame bytes of heap (9,229 B in
+// two blocks) from connect to disconnect, whatever is printed and however
+// slowly the client reads. A client whose socket takes nothing for 2 s
+// (SO_SNDTIMEO) is dropped at the first frame that fails, and its two blocks
+// are freed then.
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <functional>
 #include <mutex>
 #include <span>
@@ -67,6 +75,7 @@
 
 #include "demo_link.hpp" // module ids and message types, shared with USB
 #include "health.hpp"
+#include "log_ring.hpp"
 
 namespace demo {
 
@@ -208,26 +217,45 @@ public:
 
   bool client_connected() const { return client_fd_.load() >= 0; }
 
-  /// stdout tee: queue a chunk for the connected client as a LOG frame. Never
-  /// blocks; with no client, or a full queue, the chunk is dropped.
+  /// stdout tee: copy a chunk into the connected client's ring. Never blocks
+  /// and never allocates; with no client the chunk is dropped, and with a full
+  /// ring the oldest bytes are (counted in log_dropped()).
   void log_sink(std::span<const uint8_t> bytes) {
     if (!client_connected() || bytes.empty())
       return;
-    auto frame = espp::stream_frame::build_frame(true, kConsoleModule, kConsoleLog, bytes);
     std::lock_guard<std::mutex> lk(log_mutex_);
-    if (log_bytes_ + frame.size() > kLogCap) {
-      log_dropped_++;
-      return;
-    }
-    log_bytes_ += frame.size();
-    log_q_.push_back(std::move(frame));
+    log_.push(bytes);
+  }
+
+  /// stdout bytes a connected client did not get, since boot: pushed out of
+  /// the ring by newer ones, or printed in a session that got no ring.
+  uint32_t log_dropped() const {
+    std::lock_guard<std::mutex> lk(log_mutex_);
+    return log_.dropped();
+  }
+  /// The most stdout bytes ever waiting in the ring (of kLogCap), since boot.
+  uint32_t log_peak() const {
+    std::lock_guard<std::mutex> lk(log_mutex_);
+    return log_.peak();
   }
 
   espp::DispatcherWorker &worker() { return worker_; }
 
+  /// The ring: what a client that reads slowly can still be owed. An `atos`
+  /// reply is 0.7 KB.
+  static constexpr size_t kLogCap = 8 * 1024;
+  /// stdout bytes per LOG frame: frame and TCP header fit one 1440 B segment.
+  static constexpr size_t kLogChunk = 1024;
+  static constexpr size_t kLogFrame = logring::kFrameHeader + kLogChunk + logring::kFrameCrc;
+
 private:
-  static constexpr size_t kLogCap = 16 * 1024;
   static constexpr size_t kRxChunk = 2048;
+  static_assert(espp::stream_frame::kHeaderSize == logring::kFrameHeader &&
+                    espp::stream_frame::kCrcSize == logring::kFrameCrc &&
+                    espp::stream_frame::kMagic == logring::kFrameMagic &&
+                    espp::stream_frame::kVersion == logring::kFrameVersion &&
+                    kLogChunk <= espp::stream_frame::kMaxPayloadSize,
+                "logring::seal_frame writes espp's stream_frame version 1");
 
   // ---- server task -----------------------------------------------------------
   bool serve(std::mutex &, std::condition_variable &) {
@@ -279,8 +307,23 @@ private:
     inet_ntoa_r(peer.sin_addr, ip, sizeof(ip));
     worker_.request_reset();
     parser_bytes_ = 0;
+    // The session's stdout mirror. malloc, not new: with no room the session
+    // goes on without a mirror (OTA, reset, INFO and console lines in still
+    // work) instead of ending in abort().
+    auto *ring = static_cast<uint8_t *>(std::malloc(kLogCap));
+    log_frame_ = static_cast<uint8_t *>(std::malloc(kLogFrame));
+    if (!ring || !log_frame_) {
+      std::free(ring);
+      std::free(log_frame_);
+      ring = log_frame_ = nullptr;
+    }
+    {
+      std::lock_guard<std::mutex> lk(log_mutex_);
+      log_.attach(ring, kLogCap);
+    }
     client_fd_.store(fd);
-    logger_.info("client {}:{} connected", ip, ntohs(peer.sin_port));
+    logger_.info("client {}:{} connected{}", ip, ntohs(peer.sin_port),
+                 ring ? "" : " (no heap for the stdout mirror)");
   }
 
   void read_client(int fd) {
@@ -302,9 +345,14 @@ private:
       ::shutdown(fd, SHUT_RDWR);
       ::close(fd);
     }
-    std::lock_guard<std::mutex> lk(log_mutex_);
-    log_q_.clear();
-    log_bytes_ = 0;
+    uint8_t *ring = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(log_mutex_);
+      ring = log_.detach();
+    }
+    std::free(ring);
+    std::free(log_frame_); // this task's, or stop()'s once the task is gone
+    log_frame_ = nullptr;
   }
 
   void answer_discovery() {
@@ -353,26 +401,31 @@ private:
     }
   }
 
+  /// Send what the ring holds as LOG frames of up to kLogChunk bytes, framed
+  /// in place in the session's own buffer. At most one ring's worth per call,
+  /// so PACE? and a new client are served between calls however much is being
+  /// printed. A send that fails or times out ends the session here: the rest
+  /// of the ring is not tried, 2 s at a time, against a client that is gone.
   void flush_log() {
     if (client_lost_.exchange(false))
       close_client();
-    {
-      std::lock_guard<std::mutex> lk(log_mutex_);
-      if (log_q_.empty())
+    for (size_t sent = 0; sent < kLogCap && log_frame_;) {
+      size_t n = 0;
+      {
+        std::lock_guard<std::mutex> lk(log_mutex_);
+        n = log_.pop(std::span<uint8_t>(log_frame_ + logring::kFrameHeader, kLogChunk));
+      }
+      if (n == 0)
         return;
+      const size_t len = logring::seal_frame(log_frame_, n, espp::stream_frame::make_flags(true),
+                                             kConsoleModule, kConsoleLog);
+      send(std::span<const uint8_t>(log_frame_, len));
+      if (client_lost_.exchange(false)) {
+        close_client();
+        return;
+      }
+      sent += n;
     }
-    // Only now: a libstdc++ deque allocates its map and first node (about
-    // 550 B, two allocations) when constructed, and this runs every serve
-    // iteration, 20 times a second or more, with or without a client. Only
-    // this task takes frames out, so the queue is still non-empty below.
-    std::deque<std::vector<uint8_t>> batch;
-    {
-      std::lock_guard<std::mutex> lk(log_mutex_);
-      batch.swap(log_q_);
-      log_bytes_ = 0;
-    }
-    for (const auto &f : batch)
-      send(f);
   }
 
   // ---- modules ---------------------------------------------------------------
@@ -466,10 +519,9 @@ private:
   size_t parser_bytes_{0};
 
   std::mutex send_mutex_;
-  std::mutex log_mutex_;
-  std::deque<std::vector<uint8_t>> log_q_;
-  size_t log_bytes_{0};
-  uint32_t log_dropped_{0};
+  mutable std::mutex log_mutex_; ///< log_: any printing task, this task, the PACE? reply
+  logring::Ring log_;            ///< stdout for the client; its buffer lives per session
+  uint8_t *log_frame_{nullptr};  ///< the LOG frame being sent (kLogFrame bytes); this task only
 };
 
 } // namespace demo

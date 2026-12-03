@@ -1436,6 +1436,10 @@ std::string health_report(std::string_view what) {
     h.csv_quiet = g_stream_quiet.load(std::memory_order_relaxed);
     h.uart_waits = demo::DemoLink::uart_waits();
     h.uart_dropped = demo::DemoLink::uart_dropped();
+    if (g_eth_link) {
+      h.log_dropped = g_eth_link->log_dropped();
+      h.log_peak = g_eth_link->log_peak();
+    }
     const auto tot = g_sampler.totals();
     const auto ss = g_sampler.stats();
     h.sampler_enabled = g_sampler.is_enabled();

@@ -152,6 +152,9 @@ struct Health {
   // Console (R7): CSV stream off, prints wait for the UART, bytes its FIFO refused.
   bool csv_quiet{false}, uart_waits{true};
   uint32_t uart_dropped{0};
+  // The ethernet console's stdout ring (log_ring.hpp), since boot: bytes a
+  // connected client did not get, and the most ever waiting (of 8192).
+  uint32_t log_dropped{0}, log_peak{0};
 };
 
 inline std::string health_json(const Health &h) {
@@ -186,8 +189,10 @@ inline std::string health_json(const Health &h) {
           ",\"age_max_armed_ms\":%" PRIu32 ",\"seq_lost\":%" PRIu32 ",\"seq_reorder\":%" PRIu32
           ",\"wd_trips\":%" PRIu32 ",\"wd_ms\":%" PRIu32 "}",
           h.age_max_armed_ms, h.seq_lost, h.seq_reorder, h.watchdog_trips, h.watchdog_ms);
-  appendf(s, ",\"console\":{\"csv_quiet\":%d,\"uart_waits\":%d,\"uart_dropped\":%" PRIu32 "}}",
-          h.csv_quiet ? 1 : 0, h.uart_waits ? 1 : 0, h.uart_dropped);
+  appendf(s,
+          ",\"console\":{\"csv_quiet\":%d,\"uart_waits\":%d,\"uart_dropped\":%" PRIu32
+          ",\"log_dropped\":%" PRIu32 ",\"log_peak\":%" PRIu32 "}}",
+          h.csv_quiet ? 1 : 0, h.uart_waits ? 1 : 0, h.uart_dropped, h.log_dropped, h.log_peak);
   return s;
 }
 
