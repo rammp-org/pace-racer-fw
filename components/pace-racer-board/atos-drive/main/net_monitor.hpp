@@ -26,7 +26,11 @@
 // Runs on its own task, not on AtosLink's: the link task is one of the things
 // it watches. The driver restart runs on a short-lived thread, because
 // esp_eth_stop() needs the SPI bus and a wedged W5500 path may never give it
-// back; the watch reboots when its grace runs out either way.
+// back; the watch reboots when its grace runs out either way. A restart only
+// re-opens socket 0 and sets its interrupt mask: the mode register, MAC
+// address and buffer sizes are written once, in the driver's init, so a W5500
+// that lost its registers is not brought back by it (the snapshot taken first
+// shows that case) and the reboot that follows is the recovery.
 //
 // The breadcrumb (RTC_NOINIT, survives esp_restart and panics, not power-on)
 // says which signal froze, with the counters, heap and RTPS state at the time.
@@ -48,8 +52,11 @@
 #include <esp_heap_caps.h>
 #include <esp_netif.h>
 #include <esp_netif_net_stack.h>
+#include <esp_pthread.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 #include "lwip/dhcp.h"
 #include "lwip/etharp.h"
@@ -112,6 +119,8 @@ public:
   /// Healthy network (lease held, frames arriving) this long clears the streak.
   static constexpr uint32_t kStreakClearMs = 60000;
   static constexpr uint32_t kTickMs = 250;
+  /// Stack of the short-lived thread that stops and starts the driver.
+  static constexpr size_t kRestartStackBytes = 6144;
 
   struct Config {
     esp_eth_handle_t eth{nullptr};
@@ -353,8 +362,9 @@ private:
     }
 
     if (restart_done_.exchange(false))
-      log_warn("netwd: ethernet driver stop {} start {}", esp_err_to_name(stop_err_.load()),
-               esp_err_to_name(start_err_.load()));
+      log_warn("netwd: ethernet driver stop {} start {} (restart thread stack unused {} of {} B)",
+               esp_err_to_name(stop_err_.load()), esp_err_to_name(start_err_.load()),
+               restart_stack_unused_.load(), kRestartStackBytes);
     if (a != last_action_ && a == netwatch::Action::HELD_DRIVE)
       log_warn("netwd: {} for {} ms, but the drive is not stopped; waiting",
                netwatch::cause_name(watch_.cause()), raw_silent);
@@ -392,14 +402,40 @@ private:
              heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), w5500_json(snap_));
     if (restarting_.exchange(true))
       return; // the last restart is still stuck; the watch reboots on its own
-    // No logging on this thread (default pthread stack); the tick reports.
+    // The thread's stack comes from the heap, and a thread that cannot be
+    // created ends in std::terminate (exceptions are off). Without room for
+    // it, skip this step: the watch reboots when the grace runs out.
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < kRestartStackBytes + 2048) {
+      restarting_.store(false);
+      log_warn("netwd: no {} B block for the restart thread; leaving the driver alone",
+               kRestartStackBytes);
+      return;
+    }
+    // esp_eth_stop()/esp_eth_start() go through the driver, the PHY
+    // negotiation and an event post, with the driver's own logging: more
+    // than the 3072 B a pthread gets by default (R10). The setting applies to
+    // threads this task creates, and this is the only one.
+    esp_pthread_cfg_t was{};
+    const bool had_cfg = esp_pthread_get_cfg(&was) == ESP_OK;
+    auto pcfg = esp_pthread_get_default_config();
+    pcfg.stack_size = kRestartStackBytes;
+    pcfg.thread_name = "eth_restart";
+    esp_pthread_set_cfg(&pcfg);
+    // No logging on this thread; the tick reports.
     std::thread([eth = cfg_.eth, this] {
       stop_err_.store(esp_eth_stop(eth));
       std::this_thread::sleep_for(std::chrono::milliseconds(200));
       start_err_.store(esp_eth_start(eth));
+      restart_stack_unused_.store((int32_t)uxTaskGetStackHighWaterMark(nullptr));
       restarting_.store(false);
       restart_done_.store(true);
     }).detach();
+    if (had_cfg) {
+      esp_pthread_set_cfg(&was);
+    } else {
+      const auto def = esp_pthread_get_default_config();
+      esp_pthread_set_cfg(&def);
+    }
   }
 
   [[noreturn]] void reboot(const netwatch::Input &in, uint32_t silent) {
@@ -473,6 +509,7 @@ private:
   netwatch::Action last_action_{netwatch::Action::NONE};
   std::atomic<bool> restarting_{false}, restart_done_{false};
   std::atomic<esp_err_t> stop_err_{ESP_OK}, start_err_{ESP_OK};
+  std::atomic<int32_t> restart_stack_unused_{-1};
   std::atomic<uint32_t> silent_ms_{0}, probes_{0}, eth_restarts_{0};
   std::atomic<netwatch::Cause> cause_{netwatch::Cause::NONE};
   mutable std::mutex snap_mutex_; ///< snap_ is written by this task, read by the responder's
