@@ -535,7 +535,17 @@ private:
       esp_vfs_unregister(kVfsPath);
       return;
     }
-    setvbuf(stdout, nullptr, _IONBF, 0);
+    // Line-buffered, into a buffer that is ours: a printf or ESP_LOGx line
+    // then reaches vfs_write (the UART, the USB stream buffer, the ethernet
+    // ring) as one write. Unbuffered, the C library wrote it one character at
+    // a time, and each character took every sink's lock; on 2026-12-02 each
+    // was also its own heap frame and TCP segment on the ethernet console
+    // (wheel-coredumps.md, section 13). Nothing here prints a prompt or an
+    // echo without a newline. A line longer than the buffer leaves in pieces.
+    // If the library refuses, go back to unbuffered.
+    static char s_stdout_buf[256];
+    if (setvbuf(stdout, s_stdout_buf, _IOLBF, sizeof(s_stdout_buf)) != 0)
+      setvbuf(stdout, nullptr, _IONBF, 0);
   }
 
   Config cfg_;
