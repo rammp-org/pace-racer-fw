@@ -1293,8 +1293,10 @@ TaskHandle_t g_main_task = nullptr; // app_main / console task, for its stack ma
 // holds for microseconds; the two things that are not free are kept off the
 // poll path:
 //  - a task-name lookup holds the kernel lock with interrupts masked, so the
-//    handles are looked up once (resolve_stacks, end of boot), and the RTPS
-//    tasks, which come and go, are sampled by the link task that owns them;
+//    stack marks are read only while the bridge is Hi-Z (g_coasting) and at
+//    most every kStackReadEveryUs; stacks.age_s tells. No task handle is kept
+//    between two readings (see kStackTasks). The RTPS tasks, which come and
+//    go, are sampled by the link task that owns them;
 //  - heap_caps_get_largest_free_block() walks the whole heap inside the heap
 //    lock, interrupts masked on the calling core. The sampler ISR's late
 //    margin is 5 us, so it is refreshed only while the bridge is Hi-Z
@@ -1348,34 +1350,32 @@ void note_boot() {
 
 // Tasks that live from boot to reset, by the name each is created with.
 // FreeRTOS keeps 15 characters, hence "pace racer inte" (rrupts).
-struct StackEntry {
-  const char *name{""};
-  TaskHandle_t handle{nullptr};
+//
+// Only the numbers are kept, never a TaskHandle_t. Up to fw 0.4.20 the handles
+// were looked up once at the end of boot and kept. On the first boot after an
+// OTA the ethernet link's self-confirm thread was a second task named
+// "eth_link" (demo::detach_named_thread says why); the lookup returned that
+// one, the thread ended seconds later, and the next PACE?stacks read a stack
+// pointer out of its freed TCB: 0 B "unused" on drive_right, a LoadProhibited
+// panic on drive_left (2026-12-03 08:07, uxTaskGetStackHighWaterMark from
+// health_report). A handle is now looked up by name and used in the same
+// pass, about 20 short kernel critical sections (as the 'atos' command does
+// six at a time), and only while the bridge is Hi-Z.
+constexpr const char *kStackTasks[] = {
+    "main",     "foc",       "supervisor", "stream",          "AtosLink", "netwd",
+    "eth_link", "eth_rx",    "usb_rx",     "con_tx",          "tcpip",    "w5500_tsk",
+    "sys_evt",  "esp_timer", "TinyUSB",    "pace racer inte", "ipc0",     "ipc1",
+    "IDLE0",    "IDLE1",
+};
+static_assert(std::size(kStackTasks) + atoslink::kRtpsTaskCount <= health::kMaxStacks,
+              "PACE?stacks holds health::kMaxStacks tasks");
+// Responder task only (health_report is the discovery responder's).
+struct StackMark {
   int32_t unused{-1};
 };
-StackEntry g_stacks[] = {
-    {"main", nullptr, -1},       {"foc", nullptr, -1},
-    {"supervisor", nullptr, -1}, {"stream", nullptr, -1},
-    {"AtosLink", nullptr, -1},   {"netwd", nullptr, -1},
-    {"eth_link", nullptr, -1},   {"eth_rx", nullptr, -1},
-    {"usb_rx", nullptr, -1},     {"con_tx", nullptr, -1},
-    {"tcpip", nullptr, -1},      {"w5500_tsk", nullptr, -1},
-    {"sys_evt", nullptr, -1},    {"esp_timer", nullptr, -1},
-    {"TinyUSB", nullptr, -1},    {"pace racer inte", nullptr, -1},
-    {"ipc0", nullptr, -1},       {"ipc1", nullptr, -1},
-    {"IDLE0", nullptr, -1},      {"IDLE1", nullptr, -1},
-};
-std::atomic<bool> g_stacks_resolved{false};
-int64_t g_stacks_read_us = 0; // responder task only
+StackMark g_stack_marks[std::size(kStackTasks)];
+int64_t g_stacks_read_us = 0; // 0 = not read yet
 constexpr int64_t kStackReadEveryUs = 5 * 1000 * 1000;
-
-// Once, at the end of boot, on the main task: about 20 name lookups, each a
-// short kernel critical section (as the 'atos' command does six at a time).
-void resolve_stacks() {
-  for (auto &e : g_stacks)
-    e.handle = xTaskGetHandle(e.name);
-  g_stacks_resolved.store(true, std::memory_order_release);
-}
 
 constexpr uint32_t kHeapWalkEveryS = 10;
 std::atomic<uint32_t> g_heap_largest{0};
@@ -1462,25 +1462,30 @@ std::string health_report(std::string_view what) {
     return health::net_json(n);
   }
   if (what == "stacks") {
-    health::Stack out[health::kMaxStacks];
-    size_t count = 0;
-    // uxTaskGetStackHighWaterMark scans the unused bytes with nothing locked;
-    // a mark only ever falls, so a 5 s old figure is as good as a new one.
+    // A mark only ever falls, so an old figure is as good as a new one. With
+    // the bridge driven nothing is looked up: the reply is the last reading
+    // and its age. The handle lives from the lookup to the scan below it
+    // (uxTaskGetStackHighWaterMark scans the unused bytes with nothing
+    // locked) and no longer.
     const int64_t now = esp_timer_get_time();
-    const bool reread = g_stacks_resolved.load(std::memory_order_acquire) &&
-                        (g_stacks_read_us == 0 || now - g_stacks_read_us >= kStackReadEveryUs);
-    if (reread)
-      g_stacks_read_us = now;
-    for (auto &e : g_stacks) {
-      if (reread && e.handle)
-        e.unused = (int32_t)uxTaskGetStackHighWaterMark(e.handle);
-      out[count++] = {e.name, e.unused};
+    if (g_coasting.load(std::memory_order_relaxed) &&
+        (g_stacks_read_us == 0 || now - g_stacks_read_us >= kStackReadEveryUs)) {
+      for (size_t i = 0; i < std::size(kStackTasks); i++) {
+        const TaskHandle_t t = xTaskGetHandle(kStackTasks[i]);
+        g_stack_marks[i].unused = t ? (int32_t)uxTaskGetStackHighWaterMark(t) : -1;
+      }
+      g_stacks_read_us = now ? now : 1;
     }
+    health::StackList list;
+    for (size_t i = 0; i < std::size(kStackTasks); i++)
+      list.add(kStackTasks[i], g_stack_marks[i].unused);
     if (g_link)
       for (size_t i = 0; i < atoslink::kRtpsTaskCount; i++)
-        out[count++] = {atoslink::kRtpsTasks[i],
-                        g_link->occupancy().stack_unused[i].load(std::memory_order_relaxed)};
-    return health::stacks_json(health_identity(), out, count);
+        list.add(atoslink::kRtpsTasks[i],
+                 g_link->occupancy().stack_unused[i].load(std::memory_order_relaxed));
+    const int32_t age_s =
+        g_stacks_read_us ? (int32_t)((now - g_stacks_read_us) / 1000000) : (int32_t)-1;
+    return health::stacks_json(health_identity(), list.items, list.count, age_s);
   }
   return {};
 }
@@ -2212,9 +2217,6 @@ extern "C" void app_main(void) {
                                  .task_config = {.name = "stream", .stack_size_bytes = 8 * 1024},
                                  .log_level = espp::Logger::Verbosity::WARN});
   stream_task.start();
-  // Every long-lived task exists now: take their handles for PACE?stacks.
-  resolve_stacks();
-
   setvbuf(stdin, nullptr, _IONBF, 0);
   fmt::print(
       "#ready bus={:.1f}V pwm=20kHz. ATOS-DRIVE: MotorCommand in, MotorState out.\n"

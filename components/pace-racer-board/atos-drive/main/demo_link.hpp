@@ -47,6 +47,7 @@
 #include <vector>
 
 #include "esp_app_desc.h"
+#include "esp_pthread.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_vfs.h"
@@ -140,6 +141,32 @@ private:
   std::atomic<int64_t> last_us_{0};
   std::function<void()> after_abort_;
 };
+
+/// A detached std::thread with a FreeRTOS task name of its own.
+///
+/// ESP-IDF's pthread layer keeps the calling thread's last esp_pthread_set_cfg()
+/// and gives it to every thread that caller creates afterwards, name included.
+/// espp::Task::start() sets it, so a bare std::thread made after a Task was
+/// started is a second task with that Task's name: the ethernet link's
+/// self-confirm thread was a second "eth_link". PACE?stacks looked tasks up by
+/// name, got that one, and read its stack mark after it had ended (the
+/// drive_left panic of 2026-12-03 08:07). Stack size, priority and core stay
+/// what the thread would have had; only the name differs, and the caller's
+/// configuration is put back.
+template <typename F> inline void detach_named_thread(const char *name, F &&fn) {
+  esp_pthread_cfg_t was{};
+  const bool had_cfg = esp_pthread_get_cfg(&was) == ESP_OK;
+  esp_pthread_cfg_t cfg = had_cfg ? was : esp_pthread_get_default_config();
+  cfg.thread_name = name;
+  esp_pthread_set_cfg(&cfg);
+  std::thread(std::forward<F>(fn)).detach();
+  if (had_cfg) {
+    esp_pthread_set_cfg(&was);
+  } else {
+    const auto def = esp_pthread_get_default_config();
+    esp_pthread_set_cfg(&def);
+  }
+}
 
 class DemoLink {
 public:
@@ -366,7 +393,7 @@ private:
 
   // ---- rollback -------------------------------------------------------------
   void start_self_verify_timer() {
-    std::thread([this] {
+    detach_named_thread("usb_verify", [this] {
       std::this_thread::sleep_for(std::chrono::seconds(cfg_.self_verify_after_s));
       if (!ota_.is_pending_verify())
         return; // a host already decided
@@ -375,7 +402,7 @@ private:
         logger_.info("image self-confirmed after {} s of healthy running", cfg_.self_verify_after_s);
       else
         logger_.error("self-confirm failed: {}", ec.message());
-    }).detach();
+    });
   }
 
   // ---- stdout tee -----------------------------------------------------------

@@ -329,15 +329,27 @@ private:
   }
 
   void read_client(int fd) {
-    uint8_t buf[kRxChunk];
-    const int r = ::recv(fd, buf, sizeof(buf), 0);
+    const int r = receive_chunk(fd);
     if (r <= 0) {
       logger_.info("client gone ({})", r == 0 ? "closed" : "error");
       close_client();
-      return;
     }
-    parser_bytes_ += r;
-    worker_.push(std::span<const uint8_t>(buf, static_cast<size_t>(r)));
+  }
+
+  /// One recv() into the dispatcher. In a frame of its own, never inlined:
+  /// the buffer is a third of this task's 6 KB stack, and with it in
+  /// read_client's frame the "client gone" line was formatted and printed
+  /// 2 KB further down than it needs to be. That was the task's deepest path,
+  /// taken at the end of every session: 1252 B were left on drive_left
+  /// (PACE?stacks, 2026-12-03).
+  [[gnu::noinline]] int receive_chunk(int fd) {
+    uint8_t buf[kRxChunk];
+    const int r = ::recv(fd, buf, sizeof(buf), 0);
+    if (r > 0) {
+      parser_bytes_ += r;
+      worker_.push(std::span<const uint8_t>(buf, static_cast<size_t>(r)));
+    }
+    return r;
   }
 
   void close_client() {
@@ -477,7 +489,7 @@ private:
 
   // ---- rollback gate ---------------------------------------------------------
   void start_self_verify() {
-    std::thread([this] {
+    detach_named_thread("eth_verify", [this] {
       // Wait for a lease, however long that takes, then the healthy window.
       while (running_.load()) {
         if (!ota_.is_pending_verify())
@@ -497,7 +509,7 @@ private:
                      cfg_.self_verify_after_s);
       else
         logger_.error("self-confirm failed: {}", ec.message());
-    }).detach();
+    });
   }
 
   Config cfg_;

@@ -9,7 +9,8 @@
 //                 timing, MotorCommand stream statistics
 //   PACE?net      network watchdog counters, the last W5500 register snapshot,
 //                 RTPS counters and table occupancy
-//   PACE?stacks   bytes of each task's stack never used
+//   PACE?stacks   bytes of each task's stack never used, and how old that
+//                 reading is
 //
 // A firmware older than this answers all four with the "PACE?" reply (it
 // matches on the first five bytes), so a logger can tell by the keys.
@@ -267,10 +268,29 @@ struct Stack {
 
 inline constexpr size_t kMaxStacks = 32;
 
-inline std::string stacks_json(const Identity &id, const Stack *stacks, size_t count) {
+/// The tasks of one reply. It holds kMaxStacks and refuses the next, so the
+/// reply has a largest size whatever the application's task table grows to
+/// (test_health.cpp builds that largest reply and checks it against
+/// kMaxReplyBytes).
+struct StackList {
+  Stack items[kMaxStacks];
+  size_t count{0};
+  bool add(const char *name, int32_t unused) {
+    if (count >= kMaxStacks)
+      return false;
+    items[count++] = {name, unused};
+    return true;
+  }
+};
+
+/// age_s: seconds since the marks were read from the tasks, -1 = not read yet
+/// (the application reads them only while the bridge is Hi-Z).
+inline std::string stacks_json(const Identity &id, const Stack *stacks, size_t count,
+                               int32_t age_s) {
   std::string s;
-  s.reserve(1000);
+  s.reserve(1100);
   append_identity(s, "stacks", id);
+  appendf(s, ",\"age_s\":%" PRId32, age_s);
   s += ",\"stack_unused\":{";
   for (size_t i = 0; i < count && i < kMaxStacks; i++)
     appendf(s, "%s\"%.15s\":%" PRId32, i ? "," : "", stacks[i].name, stacks[i].unused);

@@ -158,16 +158,45 @@ static void test_stacks() {
     e.name = "a_task_name_that_is_too_long"; // cut to FreeRTOS's 15
     e.unused = -2147483647 - 1;
   }
-  const std::string s = health::stacks_json(worst_identity(), st, health::kMaxStacks + 4);
+  const std::string s =
+      health::stacks_json(worst_identity(), st, health::kMaxStacks + 4, -2147483647 - 1);
   std::printf("  stacks worst case %zu B\n", s.size());
   CHECK(well_formed(s));
   CHECK(s.size() <= health::kMaxReplyBytes);
   CHECK(has(s, "\"a_task_name_tha\":"));
 
   const health::Stack two[] = {{"main", 7000}, {"rtps_protocol", -1}};
-  const std::string t = health::stacks_json(health::Identity{}, two, 2);
+  const std::string t = health::stacks_json(health::Identity{}, two, 2, 3);
   CHECK(well_formed(t));
-  CHECK(has(t, "\"stack_unused\":{\"main\":7000,\"rtps_protocol\":-1}}"));
+  CHECK(has(t, "\"age_s\":3,\"stack_unused\":{\"main\":7000,\"rtps_protocol\":-1}}"));
+
+  // The list the application fills: every task it can hold, each with the
+  // longest name FreeRTOS keeps and the longest number, then one task more.
+  // The reply is the largest there can be and still one frame.
+  health::StackList list;
+  static const char *const kNames[] = {"fifteen_chars_0", "fifteen_chars_1", "fifteen_chars_2",
+                                       "fifteen_chars_3"};
+  size_t added = 0;
+  for (size_t i = 0; i < health::kMaxStacks + 8; i++)
+    added += list.add(kNames[i % 4], -2147483647 - 1) ? 1 : 0;
+  CHECK(added == health::kMaxStacks);
+  CHECK(list.count == health::kMaxStacks);
+  CHECK(!list.add("one_too_many", 1));
+  CHECK(list.count == health::kMaxStacks);
+  const std::string full =
+      health::stacks_json(worst_identity(), list.items, list.count, -2147483647 - 1);
+  std::printf("  stacks, %zu tasks (the most a reply holds): %zu of %zu B\n", list.count,
+              full.size(), health::kMaxReplyBytes);
+  CHECK(well_formed(full));
+  CHECK(full.size() <= health::kMaxReplyBytes);
+  size_t entries = 0;
+  for (size_t at = full.find("\"fifteen_chars_"); at != std::string::npos;
+       at = full.find("\"fifteen_chars_", at + 1))
+    entries++;
+  CHECK(entries == health::kMaxStacks);
+  CHECK(!has(full, "one_too_many"));
+  // The same size whatever the count claims: the builder stops at kMaxStacks.
+  CHECK(health::stacks_json(worst_identity(), st, 1000, -2147483647 - 1).size() == s.size());
 }
 
 int main() {
