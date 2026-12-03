@@ -144,6 +144,7 @@ static void test_failing_store_never_stops_boot() {
   int w0 = st2.writes;
   for (uint32_t t = 0; t < 60000; t += 1000)
     r2.poll(Live{.now_ms = 1000 + t}, true);
+  // cppcheck-suppress duplicateExpression ; the store's virtual calls change it in between
   CHECK(st2.writes - w0 <= 8); // ~1 per 10 s, not one per poll
 }
 
@@ -213,6 +214,7 @@ static void test_wear_day() {
                 .soft = soft},
            state == 0);
   }
+  // cppcheck-suppress duplicateExpression ; the store's virtual calls change it in between
   const int day = st.writes - w0;
   std::printf("simulated day, drives every 20 min: %d writes\n", day);
   CHECK(day <= (int)(86400 / (kMinGapMs / 1000))); // hard ceiling from the gap
@@ -280,6 +282,7 @@ static void test_reply_size() {
   const MemStore *ms = &st;
   const int reads0 = ms->reads;
   const std::string held = boots_json(r, id, 0, false);
+  // cppcheck-suppress knownConditionTrueFalse ; the store's virtual calls change it in between
   CHECK(ms->reads == reads0);
   CHECK(held.find("\"held\":3") != std::string::npos);
   CHECK(boots_json(r, id, 1, false).find("\"held\":4") != std::string::npos);
