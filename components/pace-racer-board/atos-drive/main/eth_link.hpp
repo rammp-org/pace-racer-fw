@@ -19,6 +19,9 @@
 //                 0xFF discovery
 //   UDP :5556   "PACE?" in (broadcast or unicast) -> one JSON line back,
 //               unicast to the asker: who this board is and where to connect.
+//               "PACE?health", "PACE?net" and "PACE?stacks" get the read-only
+//               health reports instead (health.hpp), so a soak logger needs no
+//               TCP session, whose log queue costs heap.
 //               Host-initiated on purpose: the bench switch eats board-
 //               originated multicast (see atos-bench-network), but a unicast
 //               reply to a broadcast question always gets through.
@@ -63,6 +66,7 @@
 #include "task.hpp"
 
 #include "demo_link.hpp" // module ids and message types, shared with USB
+#include "health.hpp"
 
 namespace demo {
 
@@ -82,6 +86,10 @@ public:
     /// JSON object for INFO and the discovery reply: the app adds axis,
     /// calibration state and anything else a host wants to route on.
     std::function<std::string()> info_json{nullptr};
+    /// The reply to "PACE?<what>" on the discovery port ("health", "net",
+    /// "stacks"; health.hpp). Empty = not a report this board has: it gets the
+    /// plain PACE? reply, as it would from an older firmware.
+    std::function<std::string(std::string_view what)> report_json{nullptr};
     /// The current IPv4 lease, empty when there is none.
     std::function<std::string()> ip_fn{nullptr};
     /// Serve the flash core dump (module 4) over ethernet too. A sealed wheel
@@ -309,7 +317,19 @@ private:
     buf[r] = 0;
     if (std::strncmp(buf, "PACE?", 5) != 0)
       return;
-    const std::string reply = info();
+    // "PACE?<what>": a health report, if the app has one by that name.
+    std::string_view what(buf + 5, static_cast<size_t>(r) - 5);
+    while (!what.empty() && static_cast<unsigned char>(what.back()) <= ' ')
+      what.remove_suffix(1);
+    std::string reply;
+    if (!what.empty() && cfg_.report_json)
+      reply = cfg_.report_json(what);
+    if (reply.empty())
+      reply = info();
+    else if (reply.size() > health::kMaxReplyBytes)
+      // More than one frame would be fragmented on the way out and cut short
+      // by the tools' 2048 B read: say so instead.
+      reply = fmt::format("{{\"error\":\"reply too long\",\"bytes\":{}}}", reply.size());
     ::sendto(udp_fd_, reply.data(), reply.size(), 0, reinterpret_cast<sockaddr *>(&from), len);
   }
 

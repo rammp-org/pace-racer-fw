@@ -105,6 +105,50 @@ which is why discovery is a host question with a unicast answer rather than
 mDNS. On this Mac bind to the dock interface for 169.254 targets (the tool
 does) or Tailscale swallows the traffic.
 
+## Health reports (2026-12-02)
+
+Three more questions on the discovery port, each answered like `PACE?` with one
+JSON line by unicast (`main/health.hpp`). Read-only, no TCP session, so a soak
+logger can poll them while the MIB drives and a console client is connected:
+
+```
+tools/eth_link.py drive_left health         # all three, merged
+echo -n 'PACE?health' | nc -u -w1 <ip> 5556  # or by hand
+```
+
+| question | what comes back |
+| --- | --- |
+| `PACE?health` | `heap` free / min / largest block; `boot` reset reason and resets since power-on (sw, panic, wdt, brownout; RTC memory); `drive` state, mode, fault, command age; `sampler` samples and late samples since boot, longest ISR, FOC-task runs, longest FOC computation and longest gap between two FOC runs (`foc_period_max_us`, 50 nominal); `cmd` MotorCommands received, streams, longest gap inside a stream ever and in the last 10 to 20 s, gaps over half the watchdog and over the watchdog, oldest command the drive ran on while ARMED, sequence numbers lost and reordered, watchdog trips |
+| `PACE?net` | `net` link, lease, frames received, of those unicast to this board, frames sent, send errors, silence, probes, driver restarts, reboot streak, cause; `w5500` the latest register snapshot and its age; `last_net_reset_w5500` the one the last watchdog reboot left; `rtps` up, restarts, rebuilds, samples in and out, refused sends, matched endpoints, remote participants in the table and its size, writers matched to the command and tuning readers, readers matched to the state writer, the proxy pool size, espp's `sfr_unexpected_sn` and `history_overwrite_drops` |
+| `PACE?stacks` | bytes never used of every long-lived task's stack and of the five RTPS tasks (-1: no such task now) |
+
+Each reply starts with `reply`, `version`, `axis`, `axis_name`, `mac`,
+`uptime_s`, and fits one Ethernet frame (the host test checks 1400 B with every
+counter at its largest). Firmware older than this answers all three with the
+plain `PACE?` reply, which has no `reply` key.
+
+Cost on the board. The sampler ISR is untouched. The FOC task gains one
+compare and, on a new maximum, one store per 50 us run (the period maximum);
+the supervisor a few integer operations per received MotorCommand, inside the
+lock it already takes; the ethernet input and output paths one counter each
+and a 6-byte compare per received frame. Everything else runs when a host asks, on the
+discovery task (priority 4), and reads atomics. Two things mask interrupts and
+are kept away from a driven motor: task-name lookups (done once at the end of
+boot, and by the link task when it brings a participant up) and the walk for
+the largest free block (only while the bridge is Hi-Z and at most every 10 s;
+`largest_age_s` says how old the figure is, and it stays 0 until the first
+walk). Stack marks are re-read at most every 5 s, RTPS occupancy is sampled by
+the link task every 5 s.
+
+The network watchdog reads 20 W5500 registers (about 1 ms of SPI, on its own
+task, under the driver's lock) at start, at the first probe of a silence,
+before a driver restart and before a reboot. The last one goes into the RTC
+breadcrumb and the next boot logs it. As the driver leaves a healthy chip:
+`ver` 04, `shar` the ethernet MAC, `s0_sr` 42, both buffers 16 KB, `phycfgr`
+bit 0 set. A chip that reset itself reads `shar` 000000000000, `s0_sr` 00 and
+2 KB buffers; one that is configured and still silent points at the cable,
+the switch or the receive task instead.
+
 ## Driving it
 
 The MIB, or `tests/host_mib/mib_stub`, streams `MotorCommand` at 10..50 Hz.
