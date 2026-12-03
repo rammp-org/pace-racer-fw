@@ -46,3 +46,7 @@ add_test(NAME link_watch COMMAND test_link_watch)
 add_executable(test_net_watch test_net_watch.cpp)
 target_include_directories(test_net_watch PRIVATE ${MAIN})
 add_test(NAME net_watch COMMAND test_net_watch)
+
+add_executable(test_health test_health.cpp)
+target_include_directories(test_health PRIVATE ${MAIN})
+add_test(NAME health COMMAND test_health)
