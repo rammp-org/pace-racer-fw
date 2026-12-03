@@ -112,9 +112,12 @@ CONFIG_RTPS_ENABLE_RPC=n
 
 # Protocol task ("rtps_protocol") stack, 4096 B by default (D49). Both chair
 # wheels' stored core dumps (two different earlier builds) are "A stack
-# overflow in task rtps_protocol has been detected". 6144 B costs 2 KB of heap
-# per participant; 'atos' prints the bytes that stay unused.
-CONFIG_RTPS_SPDP_WRITER_STACKSIZE=6144
+# overflow in task rtps_protocol has been detected". 6144 B (D49) cost 2 KB of
+# heap per participant and 8192 B (fw 0.4.19) costs 2 KB more: the most the
+# 6144 B stack was seen to use is 3.6 KB, and the 2026-12-03 hardening asked
+# for the same 8192 B on every node. 'atos' and PACE?stacks print the bytes
+# that stay unused.
+CONFIG_RTPS_SPDP_WRITER_STACKSIZE=8192
 
 # The other RTPS tasks (D50). CONFIG_RTPS_THREAD_POOL_READER_STACKSIZE sizes
 # both the receive workers and the reactor; it stays at espp's 8192 B for the
@@ -124,7 +127,7 @@ CONFIG_RTPS_SPDP_WRITER_STACKSIZE=6144
 #
 # The receive buffer: 1472 B, the most one Ethernet frame carries, since lwIP
 # here does not reassemble fragments. espp/rtps 1.5.0 keeps one such buffer per
-# receive worker and no longer allocates one per datagram (esp-cpp/espp#970);
+# receive worker and no longer allocates one per datagram (espp PR 970);
 # before 1.5.0 cmake/espp_rtps_receive_buffer.cmake patched the size in. 0
 # (automatic) gives the same 1472 with reassembly off; it is set so that a
 # change of the lwIP option cannot change it.
