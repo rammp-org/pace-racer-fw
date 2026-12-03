@@ -1,0 +1,7 @@
+repo,stage,cache,run_id,attempt,wall_s,build_s,size_s,size_base_s,examples_max_s,url
+pace-racer-fw,Stage 1: size delta in its own job,cold,47178017192,1,298,185,286,0,298,https://github.com/rammp-org/pace-racer-fw/actions/runs/47178017192/attempts/1
+pace-racer-fw,Stage 1: size delta in its own job,warm,47178017192,2,306,187,306,0,263,https://github.com/rammp-org/pace-racer-fw/actions/runs/47178017192/attempts/2
+pace-racer-fw,Stage 2: plus ccache 4.14,cold,47181371969,1,286,188,247,0,286,https://github.com/rammp-org/pace-racer-fw/actions/runs/47181371969/attempts/1
+pace-racer-fw,Stage 2: plus ccache 4.14,warm,47181371969,2,297,124,297,0,149,https://github.com/rammp-org/pace-racer-fw/actions/runs/47181371969/attempts/2
+pace-racer-fw,Final: plus size from the build,cold,47184362209,1,241,191,10,168,240,https://github.com/rammp-org/pace-racer-fw/actions/runs/47184362209/attempts/1
+pace-racer-fw,Final: plus size from the build,warm,47184362209,2,154,110,6,122,153,https://github.com/rammp-org/pace-racer-fw/actions/runs/47184362209/attempts/2
