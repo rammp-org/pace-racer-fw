@@ -85,6 +85,8 @@ static void test_health() {
   h.cmd_received = h.cmd_streams = h.gap_max_ms = h.gap_recent_ms = h.gaps_half = big;
   h.gaps_watchdog = h.age_max_armed_ms = h.seq_lost = h.seq_reorder = h.watchdog_trips = big;
   h.watchdog_ms = big;
+  h.csv_quiet = true;
+  h.uart_dropped = big;
   const std::string s = health::health_json(h);
   std::printf("  health worst case %zu B\n", s.size());
   CHECK(well_formed(s));
@@ -92,13 +94,14 @@ static void test_health() {
   for (const char *key :
        {"\"reply\":\"health\"", "\"heap\":{", "\"boot\":{", "\"drive\":{", "\"sampler\":{",
         "\"cmd\":{", "\"largest_age_s\":", "\"late\":", "\"foc_period_max_us\":", "\"gap_max_ms\":",
-        "\"seq_lost\":", "\"wd_trips\":"})
+        "\"seq_lost\":", "\"wd_trips\":", "\"console\":{", "\"uart_dropped\":"})
     CHECK(has(s, key));
 
   // A fresh board: small numbers, same shape.
   const std::string z = health::health_json(health::Health{});
   CHECK(well_formed(z));
   CHECK(has(z, "\"wd_trips\":0"));
+  CHECK(has(z, "\"console\":{\"csv_quiet\":0,\"uart_waits\":1,\"uart_dropped\":0}}"));
 }
 
 static void test_net() {

@@ -53,6 +53,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
+#include "hal/uart_ll.h"
 #include "sdkconfig.h"
 
 #include "coredump.hpp"
@@ -189,6 +190,15 @@ public:
   }
 
   ~DemoLink() { s_instance = nullptr; }
+
+  /// Whether a print waits for the UART (true, the default: every byte gets
+  /// out, at 87 us each at 115200 baud) or puts what fits into the UART's
+  /// FIFO and drops the rest (false). The USB and ethernet sinks are not
+  /// affected. See motor::kQuietConsole.
+  static void uart_wait(bool wait) { s_uart_wait.store(wait, std::memory_order_relaxed); }
+  static bool uart_waits() { return s_uart_wait.load(std::memory_order_relaxed); }
+  /// Bytes not sent to the UART because its FIFO was full.
+  static uint32_t uart_dropped() { return s_uart_dropped.load(std::memory_order_relaxed); }
 
   DemoLink(const DemoLink &) = delete;
   DemoLink &operator=(const DemoLink &) = delete;
@@ -373,6 +383,8 @@ private:
   static constexpr size_t kRxCap = 2048;
   static inline DemoLink *s_instance{nullptr};
   static inline int s_uart_fd{-1};
+  static inline std::atomic<bool> s_uart_wait{true};
+  static inline std::atomic<uint32_t> s_uart_dropped{0};
   // stdout bytes on their way to the USB sinks. The USB writes run on a drain
   // task pinned to TinyUSB's own core, never on the printing task: a TinyUSB
   // write copies into its FIFO inside a spinlock critical section
@@ -396,8 +408,12 @@ private:
     // A logging call made *by* the USB stack from inside a write would recurse
     // back into it; break the loop per task.
     bool &in_write = s_in_write;
-    if (s_uart_fd >= 0)
-      ::write(s_uart_fd, data, size);
+    if (s_uart_fd >= 0) {
+      if (s_uart_wait.load(std::memory_order_relaxed))
+        ::write(s_uart_fd, data, size);
+      else
+        uart_write_what_fits(static_cast<const uint8_t *>(data), size);
+    }
     if (in_write)
       return static_cast<ssize_t>(size);
     in_write = true;
@@ -418,6 +434,38 @@ private:
     }
     in_write = false;
     return static_cast<ssize_t>(size);
+  }
+
+  /// The UART leg without the wait: as much as its transmit FIFO has room for
+  /// right now, the rest counted and dropped. Straight to the FIFO, not through
+  /// the UART VFS, whose write holds a lock for as long as the bytes take to
+  /// leave. LF goes out as CR LF, as the VFS does. Two bytes stay free: a
+  /// waiting writer on another task tests for two and then writes one. Two
+  /// tasks here at once can still overfill it, and the UART then drops bytes
+  /// of a log nobody is promised.
+  static void uart_write_what_fits(const uint8_t *data, size_t size) {
+#if defined(CONFIG_ESP_CONSOLE_UART_NUM) && CONFIG_ESP_CONSOLE_UART_NUM >= 0
+    uart_dev_t *hw = UART_LL_GET_HW(CONFIG_ESP_CONSOLE_UART_NUM);
+    const uint32_t room = uart_ll_get_txfifo_len(hw);
+    size_t fits = room > 2 ? room - 2 : 0;
+    size_t i = 0;
+    for (; i < size; i++) {
+      const size_t need = data[i] == '\n' ? 2 : 1;
+      if (fits < need)
+        break;
+      if (data[i] == '\n') {
+        const uint8_t cr = '\r';
+        uart_ll_write_txfifo(hw, &cr, 1);
+      }
+      uart_ll_write_txfifo(hw, &data[i], 1);
+      fits -= need;
+    }
+    if (i < size)
+      s_uart_dropped.fetch_add((uint32_t)(size - i), std::memory_order_relaxed);
+#else
+    (void)data;
+    (void)size;
+#endif
   }
 
   void usb_sinks(std::span<const uint8_t> bytes) {

@@ -482,7 +482,9 @@ std::atomic<int> g_cap_want{0}; // 0 = idle
 std::atomic<int> g_cap_every{20};
 std::atomic<int> g_cap_mode{0};
 
-std::atomic<bool> g_stream_quiet{false}; // 'sq 1': suppress the CSV stream
+// 'sq 1': suppress the CSV stream. app_main starts it quiet on the chair's
+// wheels (motor::kQuietConsole, R7).
+std::atomic<bool> g_stream_quiet{false};
 std::atomic<bool> g_ota_saved_quiet{false}; // g_stream_quiet before an OTA began
 std::atomic<float> g_sine_amp{0.0f};     // sine sweep amplitude, mech rpm
 std::atomic<float> g_sine_period{8.0f};  // sine period, s
@@ -1431,6 +1433,9 @@ std::string health_report(std::string_view what) {
       h.watchdog_trips = cs.watchdog_trips;
     }
     h.watchdog_ms = motor::kWatchdogMs;
+    h.csv_quiet = g_stream_quiet.load(std::memory_order_relaxed);
+    h.uart_waits = demo::DemoLink::uart_waits();
+    h.uart_dropped = demo::DemoLink::uart_dropped();
     const auto tot = g_sampler.totals();
     const auto ss = g_sampler.stats();
     h.sampler_enabled = g_sampler.is_enabled();
@@ -1516,6 +1521,7 @@ extern "C" void app_main(void) {
   logger.info("Bootup — stage 1: synchronized sampler + FOC task (Clarke only, no rotation)");
   g_main_task = xTaskGetCurrentTaskHandle();
   note_boot();
+  g_stream_quiet.store(motor::kQuietConsole);
 
   using Bsp = espp::PaceRacerBoard;
   auto &bsp = Bsp::get();
@@ -2226,6 +2232,10 @@ extern "C" void app_main(void) {
       g_max_target.load(), g_sampler.trip_amps(), g_vlim.load(), g_iq_slew.load(),
       g_temp_limit.load());
 
+  // Boot is over and its log is out. From here on a sealed wheel does not make
+  // any task wait for a UART nobody reads (R7); 'uq 0' brings the wait back.
+  demo::DemoLink::uart_wait(!motor::kQuietConsole);
+
   // USB-Serial-JTAG stdin is non-blocking: getchar() returns EOF when idle.
   char line[128];
   size_t len = 0;
@@ -2746,6 +2756,12 @@ extern "C" void app_main(void) {
     } else if (sscanf(line, "sq %d", &x) == 1) {
       g_stream_quiet.store(x != 0);
       fmt::print("#stream {}\n", x ? "quiet" : "on");
+    } else if (sscanf(line, "uq %d", &x) == 1) {
+      // 'uq 1': no task waits for the UART (what does not fit its FIFO is
+      // dropped there); 'uq 0': every byte goes out, at the printer's expense.
+      demo::DemoLink::uart_wait(x == 0);
+      fmt::print("#uart {} (dropped {} B so far)\n", x ? "never waited for" : "waited for",
+                 demo::DemoLink::uart_dropped());
     } else if (strncmp(line, "capdump", 7) == 0) {
       const int n = g_cap_n.load();
       fmt::print("#capdump n={} every={} mode={}\n", n, g_cap_every.load(), g_cap_mode.load());

@@ -118,7 +118,7 @@ echo -n 'PACE?health' | nc -u -w1 <ip> 5556  # or by hand
 
 | question | what comes back |
 | --- | --- |
-| `PACE?health` | `heap` free / min / largest block; `boot` reset reason and resets since power-on (sw, panic, wdt, brownout; RTC memory); `drive` state, mode, fault, command age, longest time between two supervisor ticks (10 ms nominal); `sampler` samples and late samples since boot, longest ISR, FOC-task runs, longest FOC computation and longest gap between two FOC runs (`foc_period_max_us`, 50 nominal); `cmd` MotorCommands received, streams, longest gap inside a stream ever and in the last 10 to 20 s, gaps over half the watchdog and over the watchdog, oldest command the drive ran on while ARMED, sequence numbers lost and reordered, watchdog trips |
+| `PACE?health` | `heap` free / min / largest block; `boot` reset reason and resets since power-on (sw, panic, wdt, brownout; RTC memory); `drive` state, mode, fault, command age, longest time between two supervisor ticks (10 ms nominal); `sampler` samples and late samples since boot, longest ISR, FOC-task runs, longest FOC computation and longest gap between two FOC runs (`foc_period_max_us`, 50 nominal); `cmd` MotorCommands received, streams, longest gap inside a stream ever and in the last 10 to 20 s, gaps over half the watchdog and over the watchdog, oldest command the drive ran on while ARMED, sequence numbers lost and reordered, watchdog trips; `console` CSV stream off, prints wait for the UART, bytes its FIFO refused |
 | `PACE?net` | `net` link, lease, frames received, of those unicast to this board, frames sent, send errors, silence, probes, driver restarts, reboot streak, cause; `w5500` the latest register snapshot and its age; `last_net_reset_w5500` the one the last watchdog reboot left; `rtps` up, restarts, rebuilds, samples in and out, refused sends, matched endpoints, remote participants in the table and its size, writers matched to the command and tuning readers, readers matched to the state writer, the proxy pool size, espp's `sfr_unexpected_sn` and `history_overwrite_drops` |
 | `PACE?stacks` | bytes never used of every long-lived task's stack and of the five RTPS tasks (-1: no such task now) |
 
@@ -148,6 +148,15 @@ breadcrumb and the next boot logs it. As the driver leaves a healthy chip:
 bit 0 set. A chip that reset itself reads `shar` 000000000000, `s0_sr` 00 and
 2 KB buffers; one that is configured and still silent points at the cable,
 the switch or the receive task instead.
+
+A sealed wheel keeps its console quiet (hub20 only, `motor::kQuietConsole`):
+the 10 Hz CSV stream starts off (`sq 0` turns it on; the host tools already
+send `sq 1` when they connect), and once boot is over no task waits for the
+115200 baud UART. A print puts what fits into the UART's 128-byte FIFO and
+drops the rest there, counted in `console.uart_dropped`; `uq 0` goes back to
+waiting for every byte, for a bench session on the UART tap. The boot log is
+complete on the UART either way, and the USB and ethernet consoles always get
+everything.
 
 ## Driving it
 
