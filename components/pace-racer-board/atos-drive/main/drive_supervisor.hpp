@@ -11,6 +11,21 @@
 //             holding, every other fault is already coasting (the FOC guards
 //             exit through the gentle unload -> Hi-Z path on their own).
 //
+// Command timeout (D55). A command kWatchdogMs old while ARMED, SAFE_STOPPING
+// or HOLDING starts a SOFT timeout: ARMED safe-stops exactly as before, then
+// HOLDING. No latch. While soft:
+//   - DISARMED / ESTOP in a fresh command: honored at once (as in every state).
+//   - ARMED: ignored until the stream is healthy (kRecoverCmds commands in a
+//     row, each within kWatchdogMs of the last, over kRecoverSpanMs), the wheel
+//     is HOLDING, and the command can only ramp from the hold (VELOCITY under
+//     an accel limit, HOLD or COAST). Then the existing HOLDING -> ARMED path.
+//   - a healthy SAFE_STOP stream ends the soft timeout where it stands.
+//   - kWatchdogHardMs without recovering, or more than kSoftFlapMax soft
+//     timeouts begun in kSoftFlapWindowMs: FAULT(WATCHDOG) holding, as the
+//     200 ms watchdog used to latch (once HOLDING).
+//   - HOLDING for kSoftFaultReportMs: MotorState says FAULT(WATCHDOG), so the
+//     MIB stops the other wheel; internally still the recoverable hold.
+//
 // The supervisor never touches the FOC globals. It drives them through Hooks
 // the app provides, and reads the plant through Hooks::measure. That keeps the
 // contract testable against a fake plant and keeps every mapping (N.m -> A,
@@ -123,6 +138,11 @@ struct CmdStats {
   uint32_t seq_reorder{0};      ///< seq repeated or went back inside a stream
   uint32_t watchdog_trips{0};   ///< times the command watchdog stopped or faulted the drive
   uint32_t tick_gap_max_ms{0};  ///< longest time between two supervisor ticks (10 nominal)
+  // Soft command timeout (D55).
+  uint32_t soft_timeouts{0};   ///< soft timeouts begun (every watchdog trip is one)
+  uint32_t soft_recoveries{0}; ///< soft timeouts left by a healthy stream, no clear
+  uint32_t hard_faults{0};     ///< FAULT(WATCHDOG) latched: hard timeout or flapping
+  uint32_t soft_max_ms{0};     ///< longest soft timeout, the one under way included
 
   /// Silence that ends a stream: after it, seq continuity is not judged.
   static constexpr uint32_t kStreamBreakMs = 1000;
@@ -144,6 +164,7 @@ public:
   void on_command(const rammp::MotorCommand &c) {
     std::lock_guard<std::mutex> lk(mutex_);
     const int64_t now_us = esp_timer_get_time();
+    note_run_locked(c, now_us);
     note_command_locked(c, now_us);
     cmd_ = c;
     cmd_time_us_ = now_us;
@@ -155,6 +176,8 @@ public:
     std::lock_guard<std::mutex> lk(mutex_);
     CmdStats s = stats_;
     s.gap_recent_ms = std::max(gap_window_ms_, gap_prev_window_ms_);
+    if (soft_)
+      s.soft_max_ms = std::max(s.soft_max_ms, soft_elapsed_ms_locked(esp_timer_get_time()));
     return s;
   }
 
@@ -171,12 +194,25 @@ public:
     return have_cmd_ && cmd_age_ms_locked() < motor::kWatchdogMs;
   }
 
-  /// Latest MotorState, assembled by tick().
+  /// Latest MotorState, assembled by tick(). A soft timeout held for
+  /// kSoftFaultReportMs reads FAULT(WATCHDOG) here (D55).
   rammp::MotorState state() const {
     std::lock_guard<std::mutex> lk(mutex_);
-    return state_;
+    rammp::MotorState s = state_;
+    if (soft_report_fault_) {
+      s.state = rammp::BoardState::FAULT;
+      s.fault_code = rammp::FaultCode::WATCHDOG;
+    }
+    return s;
   }
 
+  /// In a soft command timeout (D55): stopping or holding, not latched.
+  bool soft_timeout() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return soft_;
+  }
+
+  /// The supervisor's own state (a soft timeout reported as FAULT reads HOLDING).
   rammp::BoardState board_state() const {
     std::lock_guard<std::mutex> lk(mutex_);
     return state_.state;
@@ -213,10 +249,11 @@ public:
       enter_fault_locked((m.drv_status & 0x0200u) ? FaultCode::VDS_OCP : FaultCode::DRV_FAULT,
                          false);
 
-    // 2. Clear request: a NEW counter value while faulted -> DISARMED.
+    // 2. Clear request: a NEW counter value while faulted -> DISARMED. A soft
+    //    timeout the MIB is being told is FAULT(WATCHDOG) clears the same way.
     if (have_cmd_ && cmd_.clear_fault_req_id != clear_ack_) {
       clear_ack_ = cmd_.clear_fault_req_id;
-      if (state_.state == BoardState::FAULT) {
+      if (state_.state == BoardState::FAULT || soft_report_fault_) {
         fault_ = FaultCode::NONE;
         set_state_locked(BoardState::DISARMED);
         go_idle_coast_locked();
@@ -245,20 +282,26 @@ public:
 
     // 3. Watchdog: only matters while energized. A DISARMED board with no
     //    master stays DISARMED; energizing it to "hold" would be the bug.
+    //    A trip is a soft timeout (D55): the same safe stop and hold, no latch.
+    const int64_t tick_us = esp_timer_get_time();
     const uint32_t age_ms = have_cmd_ ? cmd_age_ms_locked() : 0xFFFFu;
     const bool watchdog = have_cmd_ && age_ms >= motor::kWatchdogMs;
     if (have_cmd_ && state_.state == BoardState::ARMED)
       stats_.age_max_armed_ms = std::max(stats_.age_max_armed_ms, age_ms);
-    if (watchdog && (state_.state == BoardState::ARMED || state_.state == BoardState::SAFE_STOPPING)) {
+    const bool energized = state_.state == BoardState::ARMED ||
+                           state_.state == BoardState::SAFE_STOPPING ||
+                           state_.state == BoardState::HOLDING;
+    if (watchdog && energized && !soft_) {
+      begin_soft_timeout_locked(tick_us);
       if (state_.state == BoardState::ARMED)
         begin_safe_stop_locked(m);
-      if (!watchdog_pending_)
-        stats_.watchdog_trips++;
-      watchdog_pending_ = true;
-    } else if (watchdog && state_.state == BoardState::HOLDING) {
-      stats_.watchdog_trips++;
-      enter_fault_locked(FaultCode::WATCHDOG, /*holding=*/true);
     }
+    if (soft_ && !soft_latch_ && soft_elapsed_ms_locked(tick_us) >= motor::kWatchdogHardMs)
+      soft_latch_ = true; // the hard timeout: no healthy stream for a minute
+    if (soft_ && soft_latch_ && state_.state == BoardState::HOLDING)
+      latch_watchdog_locked(); // held already (SAFE_STOPPING latches at the hold, step 5)
+    // A healthy stream is back: kRecoverCmds in a row, the newest fresh.
+    const bool healthy = soft_ && !watchdog && stream_healthy_locked();
 
     // 4. Requested level, if the stream is live.
     if (have_cmd_ && !watchdog) {
@@ -277,8 +320,20 @@ public:
         if (state_.state == BoardState::ARMED) {
           begin_safe_stop_locked(m);
         }
+        // The master wants the wheel stopped, and it is: the soft timeout
+        // ends where it stands (still stopping or holding).
+        if (healthy && !soft_latch_)
+          end_soft_locked(/*recovered=*/true);
         break;
       case RequestedState::ARMED:
+        if (soft_) {
+          // Back into motion only on a healthy stream, from the hold, and
+          // only into a command that ramps from it (no stale, no step).
+          if (!healthy || soft_latch_ || state_.state != BoardState::HOLDING ||
+              !recoverable_locked())
+            break;
+          end_soft_locked(/*recovered=*/true);
+        }
         if (state_.state == BoardState::DISARMED || state_.state == BoardState::HOLDING) {
           if (!m.fb_calibrated) {
             enter_fault_locked(FaultCode::ENCODER, false); // "feedback": halls or encoder
@@ -309,10 +364,8 @@ public:
         set_state_locked(BoardState::HOLDING);
         if (hooks_.position)
           hooks_.position(hold_deg_, motor::kHoldMaxRpm, motor::kHoldAmps, true);
-        if (watchdog_pending_) {
-          watchdog_pending_ = false;
-          enter_fault_locked(FaultCode::WATCHDOG, /*holding=*/true);
-        }
+        if (soft_ && soft_latch_)
+          latch_watchdog_locked();
       }
       break;
     case BoardState::HOLDING:
@@ -329,6 +382,14 @@ public:
 
     // 6. Telemetry.
     const int64_t now_us = esp_timer_get_time();
+    // A soft timeout held this long reads FAULT(WATCHDOG) to the MIB (D55),
+    // unless the next tick leaves it (the hold began this tick on a healthy
+    // stream): a one-tick FAULT would make the MIB stop the drive for nothing.
+    const bool leaving = healthy && !soft_latch_ &&
+                         (cmd_.requested_state == RequestedState::SAFE_STOP ||
+                          (cmd_.requested_state == RequestedState::ARMED && recoverable_locked()));
+    soft_report_fault_ = soft_ && !leaving && state_.state == BoardState::HOLDING &&
+                         soft_elapsed_ms_locked(now_us) >= motor::kSoftFaultReportMs;
     // How long this task went without completing a tick: everything the
     // supervisor decides, the command watchdog included, waits that long.
     if (last_tick_us_ != 0)
@@ -410,7 +471,92 @@ private:
     return dt < 0 ? 0u : (uint32_t)std::min<int64_t>(dt / 1000, 0xFFFFFFFF);
   }
 
-  void set_state_locked(rammp::BoardState s) { state_.state = s; }
+  /// The run of commands the recovery rule counts (D55): each within
+  /// kWatchdogMs of the one before, seq moving forward (lost ones allowed).
+  /// Commands closer than kRecoverMinSpacingMs to the last one counted extend
+  /// the run but are not counted: a burst of late commands is one arrival.
+  void note_run_locked(const rammp::MotorCommand &c, int64_t now_us) {
+    bool continues = false;
+    if (have_cmd_) {
+      const int64_t dt = now_us - cmd_time_us_;
+      const uint8_t step = (uint8_t)(c.seq - cmd_.seq);
+      continues = dt >= 0 && dt < (int64_t)motor::kWatchdogMs * 1000 && step >= 1 && step <= 128;
+    }
+    if (!continues) {
+      run_len_ = 1;
+      run_start_us_ = run_counted_us_ = now_us;
+    } else if (now_us - run_counted_us_ >= (int64_t)motor::kRecoverMinSpacingMs * 1000) {
+      run_len_ = std::min<uint32_t>(run_len_ + 1, 0xFFFFu);
+      run_counted_us_ = now_us;
+    }
+  }
+
+  bool stream_healthy_locked() const {
+    return run_len_ >= motor::kRecoverCmds &&
+           cmd_time_us_ - run_start_us_ >= (int64_t)motor::kRecoverSpanMs * 1000;
+  }
+
+  /// A command the wheel may recover into from the hold: it ramps from there
+  /// (VELOCITY with an acceleration limit, the profile's or the command's) or
+  /// it does not move (HOLD, COAST). TORQUE, POSITION and a velocity step do not.
+  bool recoverable_locked() const {
+    switch (cmd_.mode) {
+    case rammp::ControlMode::COAST:
+    case rammp::ControlMode::HOLD:
+      return true;
+    case rammp::ControlMode::VELOCITY:
+      return motor::kMaxAccelRpmS > 0 || cmd_.accel_limit > 0;
+    default:
+      return false;
+    }
+  }
+
+  uint32_t soft_elapsed_ms_locked(int64_t now_us) const {
+    const int64_t dt = now_us - soft_start_us_;
+    return dt < 0 ? 0u : (uint32_t)std::min<int64_t>(dt / 1000, 0xFFFFFFFF);
+  }
+
+  void begin_soft_timeout_locked(int64_t now_us) {
+    stats_.watchdog_trips++;
+    stats_.soft_timeouts++;
+    soft_ = true;
+    soft_latch_ = false;
+    soft_start_us_ = now_us;
+    // Flapping: soft timeouts begun inside the window, this one included.
+    uint32_t recent = 1;
+    for (const int64_t t : soft_starts_)
+      if (now_us - t < (int64_t)motor::kSoftFlapWindowMs * 1000)
+        recent++;
+    soft_starts_[soft_starts_next_] = now_us;
+    soft_starts_next_ = (soft_starts_next_ + 1) % soft_starts_.size();
+    if (recent > motor::kSoftFlapMax)
+      soft_latch_ = true;
+  }
+
+  void end_soft_locked(bool recovered) {
+    if (!soft_)
+      return;
+    stats_.soft_max_ms = std::max(stats_.soft_max_ms, soft_elapsed_ms_locked(esp_timer_get_time()));
+    if (recovered)
+      stats_.soft_recoveries++;
+    soft_ = false;
+    soft_latch_ = false;
+    soft_report_fault_ = false;
+  }
+
+  /// The hard timeout or flapping, with the wheel held: FAULT(WATCHDOG) as the
+  /// 200 ms watchdog latched before D55 (holding, cleared by a new id).
+  void latch_watchdog_locked() {
+    stats_.hard_faults++;
+    enter_fault_locked(rammp::FaultCode::WATCHDOG, /*holding=*/true);
+  }
+
+  void set_state_locked(rammp::BoardState s) {
+    state_.state = s;
+    // DISARMED (a master's request) or any fault ends a soft timeout.
+    if (s == rammp::BoardState::DISARMED || s == rammp::BoardState::FAULT)
+      end_soft_locked(/*recovered=*/false);
+  }
 
   void go_idle_coast_locked() {
     if (hooks_.idle)
@@ -551,7 +697,21 @@ private:
   rammp::MotorState state_{};
   rammp::FaultCode fault_{rammp::FaultCode::NONE};
   bool fault_holding_{false};
-  bool watchdog_pending_{false};
+  // Soft command timeout (D55).
+  bool soft_{false};              ///< in a soft timeout: stopping or holding, not latched
+  bool soft_latch_{false};        ///< this one latches once held (hard timeout, flapping)
+  bool soft_report_fault_{false}; ///< MotorState reads FAULT(WATCHDOG) (kSoftFaultReportMs)
+  int64_t soft_start_us_{0};
+  /// When the last kSoftFlapMax soft timeouts began (far past = none).
+  std::array<int64_t, motor::kSoftFlapMax> soft_starts_ = [] {
+    std::array<int64_t, motor::kSoftFlapMax> a{};
+    a.fill(INT64_MIN / 2);
+    return a;
+  }();
+  size_t soft_starts_next_{0};
+  uint32_t run_len_{0};       ///< commands in the current run (note_run_locked)
+  int64_t run_start_us_{0};   ///< arrival of the run's first command
+  int64_t run_counted_us_{0}; ///< arrival of the last command the run counted
   uint8_t clear_ack_{0};
   rammp::MotorTuning tune_{};
   bool have_tune_{false};

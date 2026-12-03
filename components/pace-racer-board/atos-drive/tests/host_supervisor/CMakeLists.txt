@@ -23,6 +23,18 @@ foreach(profile ninebot flatbot hub20)
   endif()
   add_test(NAME supervisor_${profile} COMMAND test_supervisor_${profile})
 
+  add_executable(test_soft_timeout_${profile} test_soft_timeout.cpp)
+  target_include_directories(test_soft_timeout_${profile} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/stub ${MAIN}
+    ${RAMMP}/rammp_rtps_interface/include ${RAMMP}/rammp_rtps_messages/include
+    ${RAMMP}/rammp_rtps_actions/include ${RAMMP}/rammp_rtps_services/include)
+  if(profile STREQUAL "hub20")
+    target_compile_definitions(test_soft_timeout_${profile} PRIVATE ATOS_MOTOR_HUB20)
+  elseif(profile STREQUAL "flatbot")
+    target_compile_definitions(test_soft_timeout_${profile} PRIVATE ATOS_MOTOR_FLATBOT)
+  endif()
+  add_test(NAME soft_timeout_${profile} COMMAND test_soft_timeout_${profile})
+
   add_executable(test_trip_gate_${profile} test_trip_gate.cpp)
   target_include_directories(test_trip_gate_${profile} PRIVATE ${MAIN})
   if(profile STREQUAL "hub20")

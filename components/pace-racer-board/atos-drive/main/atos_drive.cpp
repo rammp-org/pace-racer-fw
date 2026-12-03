@@ -1430,6 +1430,11 @@ std::string health_report(std::string_view what) {
       h.seq_lost = cs.seq_lost;
       h.seq_reorder = cs.seq_reorder;
       h.watchdog_trips = cs.watchdog_trips;
+      h.soft_timeouts = cs.soft_timeouts;
+      h.soft_recoveries = cs.soft_recoveries;
+      h.hard_faults = cs.hard_faults;
+      h.soft_max_ms = cs.soft_max_ms;
+      h.soft_now = g_sup->soft_timeout();
     }
     h.watchdog_ms = motor::kWatchdogMs;
     h.csv_quiet = g_stream_quiet.load(std::memory_order_relaxed);
