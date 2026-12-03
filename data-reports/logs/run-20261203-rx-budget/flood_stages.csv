@@ -1,0 +1,15 @@
+test,stage,sent,datagrams_per_s,payload_B,t0_est,length_s,wheel,fw,ping_sent,ping_lost,resets,reset_reasons,console_sessions,sessions_with_reply
+T4a,1,RTPS INFO_TS,200,200,2026-12-03T03:04:17.0,60,drive_left,0.4.20,60,0,0,,0,0
+T4a,1,RTPS INFO_TS,200,200,2026-12-03T03:04:17.0,60,drive_right,0.4.15,60,0,0,,1,1
+T4a,2,RTPS INFO_TS,1000,200,2026-12-03T03:05:17.0,60,drive_left,0.4.20,59,47,0,,1,0
+T4a,2,RTPS INFO_TS,1000,200,2026-12-03T03:05:17.0,60,drive_right,0.4.15,59,5,1,TASK_WDT,0,0
+T4a,3,RTPS INFO_TS,5000,200,2026-12-03T03:06:17.0,60,drive_left,0.4.20,60,57,0,,0,0
+T4a,3,RTPS INFO_TS,5000,200,2026-12-03T03:06:17.0,60,drive_right,0.4.15,60,57,0,,1,0
+T4a,4,RTPS INFO_TS,1000,1400,2026-12-03T03:07:17.0,60,drive_left,0.4.20,60,46,0,,1,1
+T4a,4,RTPS INFO_TS,1000,1400,2026-12-03T03:07:17.0,60,drive_right,0.4.15,60,9,2,TASK_WDT TASK_WDT,0,0
+T4b,1,junk,1000,200,2026-12-03T03:08:18.8,60,drive_left,0.4.20,59,44,0,,0,0
+T4b,1,junk,1000,200,2026-12-03T03:08:18.8,60,drive_right,0.4.15,59,11,0,,1,1
+T4b,2,junk,5000,200,2026-12-03T03:09:18.8,60,drive_left,0.4.20,60,56,0,,0,0
+T4b,2,junk,5000,200,2026-12-03T03:09:18.8,60,drive_right,0.4.15,60,47,1,TASK_WDT,0,0
+T5,1,"malformed discovery, console sampler on",160,,2026-12-03T03:10:20.6,302,drive_left,0.4.20,302,0,0,,2,2
+T5,1,"malformed discovery, console sampler on",160,,2026-12-03T03:10:20.6,302,drive_right,0.4.15,302,14,3,PANIC PANIC PANIC,3,0

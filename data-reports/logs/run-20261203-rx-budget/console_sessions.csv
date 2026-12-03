@@ -1,0 +1,13 @@
+est,t_s,wheel,result
+2026-12-03T03:03:55.4,-21.6,drive_left,replied
+2026-12-03T03:04:56.2,39.2,drive_right,replied
+2026-12-03T03:05:56.3,99.3,drive_left,no reply
+2026-12-03T03:06:56.4,159.4,drive_right,no reply
+2026-12-03T03:07:57.6,220.6,drive_left,replied
+2026-12-03T03:08:58.2,281.1,drive_right,replied
+2026-12-03T03:10:57.2,400.2,drive_right,no reply
+2026-12-03T03:11:57.5,460.5,drive_left,replied
+2026-12-03T03:12:57.6,520.5,drive_right,no reply
+2026-12-03T03:13:57.8,580.8,drive_left,replied
+2026-12-03T03:14:57.8,640.8,drive_right,no reply
+2026-12-03T03:15:57.9,700.9,drive_left,replied
