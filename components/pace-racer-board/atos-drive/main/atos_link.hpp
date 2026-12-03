@@ -301,7 +301,14 @@ private:
       sample_participant(now_ms());
 
     if (publisher_ && cfg_.state_fn) {
-      if (publisher_->publish(cfg_.state_fn())) {
+      // With the cable out the address stays for up to 120 s
+      // (CONFIG_ESP_NETIF_LOST_IP_TIMER) and so does the participant, and
+      // every send lwIP refuses costs an error line and a heap string inside
+      // espp's socket, under the facade's, the writer's and the transport's
+      // mutexes (espp audit E8). Nothing can leave anyway: skip the publish.
+      if (!espp::PaceRacerBoard::get().ethernet_link_up()) {
+        counters_.tx_fail.fetch_add(1, std::memory_order_relaxed);
+      } else if (publisher_->publish(cfg_.state_fn())) {
         counters_.tx_ok.fetch_add(1, std::memory_order_relaxed);
       } else {
         counters_.tx_fail.fetch_add(1, std::memory_order_relaxed);
