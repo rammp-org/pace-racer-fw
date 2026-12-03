@@ -1,11 +1,22 @@
 name: Static analysis
 
 on:
-  # 'pull_request_target' allows this Action to also run on forked repositories
-  # The output will be shown in PR comments (unless the 'force_console_print' flag is used)
-  pull_request_target:
+  # pull_request, not pull_request_target: since 2026-12-03 GitHub blocks
+  # pull_request_target in public repositories by default, and every run here ended in
+  # startup_failure. This job needs no secrets, only a token that can comment on the PR,
+  # which pull_request gives to branches of this repository.
+  pull_request:
     branches:
       - "*"
+
+# A new push to a PR cancels that PR's run still in progress, instead of both running.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write # the results comment
 
 jobs:
   static_analysis:
@@ -20,6 +31,9 @@ jobs:
       with:
         # Do not build the project and do not use cmake to generate compile_commands.json
         use_cmake: false
+
+        # A fork's pull_request token cannot comment, so print the results to the log there.
+        force_console_print: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
 
         # (Optional) cppcheck args
         cppcheck_args: --check-level=exhaustive --force --enable=all --inline-suppr --inconclusive --platform=mips32 --std=c++17 --suppressions-list=$GITHUB_WORKSPACE/suppressions.txt
