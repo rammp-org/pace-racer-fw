@@ -476,7 +476,7 @@ std::atomic<int> g_rl_left{0};
 // task fills it, the host reads it back ('capdump'). Mode 0 records
 // rotor_pos_deg / rotor_rpm / iq at a decimated rate; mode 1 records
 // ialpha / ibeta / valpha every tick (for R/L fits).
-static constexpr int kCapMax = 3000; // 36 KB
+static constexpr int kCapMax = motor::kCapRows; // 12 B a row: 36 KB, or 6 KB on hub20
 static float g_cap_buf[kCapMax][3];
 std::atomic<int> g_cap_n{0};
 std::atomic<int> g_cap_want{0}; // 0 = idle
@@ -2749,7 +2749,7 @@ extern "C" void app_main(void) {
       int ms = 15;
       sscanf(line, "rl %f %d", &v, &ms);
       v = std::clamp(v, 0.1f, 2.5f);
-      ms = std::clamp(ms, 2, 100);
+      ms = std::clamp(ms, 2, std::min(100, kCapMax / 20)); // 20 rows per ms; the ring bounds it
       if (!g_sampler.is_enabled()) {
         fmt::print("! sampler disabled — 'e 1' first\n");
       } else {
