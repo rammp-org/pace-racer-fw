@@ -177,6 +177,14 @@ bool PaceRacerBoard::init_motor(const PaceRacerBoard::BldcMotor::Config &motor_c
   bool run_task = true;
   std::error_code ec;
   encoder_ = std::make_shared<Encoder>(encoder_config_);
+  // The encoder's update runs in the esp_timer task (priority 22, CPU 0) every
+  // core_update_period_us, and every frame that fails its check logs a
+  // warning. espp::Logger's rate limit is off unless set, so a board with no
+  // encoder on the SSI lines (the chair's hub wheels) printed up to 1000 lines
+  // a second: on the boot UART that is 5.8 ms a line, CPU 0 never idles, and
+  // the task watchdog resets the board before app_main is through. Set the
+  // limit before the timer starts.
+  encoder_->set_log_rate_limit(encoder_log_rate_limit);
   encoder_->initialize(run_task, ec);
   if (ec) {
     logger_.error("Could not initialize encoder: {}", ec.message());
