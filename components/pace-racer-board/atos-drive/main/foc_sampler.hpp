@@ -439,12 +439,24 @@ public:
     }
     return st;
   }
+  /// Samples and late samples since boot, for a poller that must not reset
+  /// anything (PACE?health): what reset_stats() has cleared so far plus the
+  /// live counts. Task context; adds nothing to the ISR.
+  struct Totals {
+    uint32_t samples;
+    uint32_t late;
+  };
+  Totals totals() const {
+    return {n_base_.load(std::memory_order_relaxed) + n_.load(std::memory_order_relaxed),
+            late_base_.load(std::memory_order_relaxed) +
+                late_count_.load(std::memory_order_relaxed)};
+  }
   void reset_stats() {
-    n_.store(0);
+    n_base_.fetch_add(n_.exchange(0), std::memory_order_relaxed);
     cyc_sum_.store(0);
     cyc_min_.store(0xffffffff);
     cyc_max_.store(0);
-    late_count_.store(0);
+    late_base_.fetch_add(late_count_.exchange(0), std::memory_order_relaxed);
     clear_filter_counters();
     dbl_n_.store(0);
     dbl_dis_.store(0);
@@ -1042,6 +1054,10 @@ private:
   CapSample cap_[kCapN] = {};
   std::atomic<uint32_t> cap_head_{0};
   std::atomic<bool> cap_frozen_{false};
+  // n_ and late_count_ as reset_stats() last cleared them (task context only).
+  // Last in the class on purpose: no member the ISR uses changes its offset,
+  // so on_sample() compiles to the same bytes as before these existed.
+  std::atomic<uint32_t> n_base_{0}, late_base_{0};
 };
 
 inline FocSampler *FocSampler::s_self = nullptr;
