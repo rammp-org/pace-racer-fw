@@ -59,23 +59,108 @@ jobs:
         path: "."
         target: ${{ env.IDF_TARGET }}
         extra_docker_args: ${{ env.IDF_CACHE_DOCKER_ARGS }}
-        command: ccache --zero-stats && idf.py build && ccache --show-stats --verbose
+        command: >-
+          ccache --zero-stats && idf.py build && ccache --show-stats --verbose
+          && idf.py size --format json2 --output-file idf_size.json
 
-  # Its own job so its two builds (PR head and base) run beside the other builds.
-  size-delta:
+    # The size delta reads the PR's size from this build instead of building the PR again.
+    - name: Keep this build's size
+      uses: actions/upload-artifact@v7
+      with:
+        name: size-head
+        path: idf_size.json
+        retention-days: 7
+
+  # The size delta's base: the PR's base commit, built in the same directory as build-main
+  # so it reads the same compiler cache. Restore only; the builds of main save it.
+  size-base:
 
     runs-on: ubuntu-latest
 
     steps:
-    - name: Determine Size Delta
-      uses: esp-cpp/esp-idf-size-delta@v1
+    - name: Checkout base
+      uses: actions/checkout@v5
       with:
-        app_name: ${{ env.APP_NAME }}
-        app_path: "."
-        idf_target: ${{ env.IDF_TARGET }}
-        idf_version: ${{ env.IDF_VERSION }}
-        idf_component_manager: ${{ env.IDF_COMPONENT_MANAGER }}
-        flash_total_override: ${{ env.FLASH_TOTAL_OVERRIDE }}
+        ref: ${{ github.event.pull_request.base.sha }}
+
+    - name: Get ccache ${{ env.CCACHE_VERSION }}
+      run: |
+        curl -fsSL -o "$RUNNER_TEMP/ccache.tar.xz" "https://github.com/ccache/ccache/releases/download/v${CCACHE_VERSION}/ccache-${CCACHE_VERSION}-linux-x86_64-musl-static.tar.xz"
+        echo "${CCACHE_SHA256}  $RUNNER_TEMP/ccache.tar.xz" | sha256sum --check -
+        mkdir -p "$RUNNER_TEMP/ccache-bin"
+        tar -xJf "$RUNNER_TEMP/ccache.tar.xz" -C "$RUNNER_TEMP/ccache-bin" --strip-components=1 --wildcards '*/ccache'
+
+    - name: Compiler cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/ccache
+        key: ccache-${{ env.IDF_TARGET }}-${{ env.IDF_VERSION }}-main-${{ github.run_id }}
+        restore-keys: ccache-${{ env.IDF_TARGET }}-${{ env.IDF_VERSION }}-main-
+
+    - name: Size of the base
+      uses: espressif/esp-idf-ci-action@v1
+      with:
+        esp_idf_version: ${{ env.IDF_VERSION }}
+        path: "."
+        target: ${{ env.IDF_TARGET }}
+        extra_docker_args: ${{ env.IDF_CACHE_DOCKER_ARGS }}
+        command: >-
+          ccache --zero-stats && idf.py size --format json2 --output-file idf_size.json
+          && ccache --show-stats --verbose
+
+    - name: Keep the base's size
+      uses: actions/upload-artifact@v7
+      with:
+        name: size-base
+        path: idf_size.json
+        retention-days: 7
+
+  # The report and PR comment of esp-cpp/esp-idf-size-delta@v1, made by its own scripts
+  # from the two sizes above. The action itself builds the PR and the base again, each in a
+  # fresh directory of its own, and has no input to give either build a compiler cache.
+  size-delta:
+
+    needs: [build-main, size-base]
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Get the sizes
+      uses: actions/download-artifact@v8
+      with:
+        pattern: size-*
+
+    - name: Get the size-delta scripts
+      uses: actions/checkout@v5
+      with:
+        repository: esp-cpp/esp-idf-size-delta
+        ref: v1
+        path: esp-idf-size-delta
+
+    - name: Determine Size Delta
+      run: |
+        for side in head base; do
+          python3 esp-idf-size-delta/idf_size_report.py --in-file "size-$side/idf_size.json" \
+            --out-file "${side}_size.json" --flash-total-override "$FLASH_TOTAL_OVERRIDE"
+        done
+        python3 esp-idf-size-delta/render_markdown.py --app-name "$APP_NAME" \
+          --head-json head_size.json --base-json base_size.json > size_delta.md
+        cat size_delta.md >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Comment on PR
+      uses: actions/github-script@v9
+      with:
+        script: |
+          const body = require('fs').readFileSync('size_delta.md', 'utf8');
+          const marker = `<!-- esp-idf-size-delta:${process.env.APP_NAME} -->`;
+          const {owner, repo, number} = context.issue;
+          const comments = await github.paginate(github.rest.issues.listComments,
+                                                 {owner, repo, issue_number: number});
+          const existing = comments.find(c => c.body && c.body.includes(marker));
+          if (existing) {
+            await github.rest.issues.updateComment({owner, repo, comment_id: existing.id, body});
+          } else {
+            await github.rest.issues.createComment({owner, repo, issue_number: number, body});
+          }
 
   build-examples:
     runs-on: ubuntu-latest
