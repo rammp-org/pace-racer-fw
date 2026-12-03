@@ -32,12 +32,23 @@ jobs:
       with:
         fetch-depth: 0
 
+    # The same compiler cache as build.yml's build-main. Saved from main, it is the one
+    # every new PR starts from (a PR's own caches stay in that PR's scope).
+    - name: Compiler cache
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/ccache
+        key: ccache-${{ env.IDF_TARGET }}-${{ env.IDF_VERSION }}-main-${{ github.run_id }}
+        restore-keys: ccache-${{ env.IDF_TARGET }}-${{ env.IDF_VERSION }}-main-
+
     - name: Build Main Code
       uses: espressif/esp-idf-ci-action@v1
       with:
         esp_idf_version: ${{ env.IDF_VERSION }}
         path: '.'
         target: ${{ env.IDF_TARGET }}
+        extra_docker_args: -v ${{ runner.temp }}/ccache:/ccache -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=500M
+        command: ccache --zero-stats && idf.py build && ccache --show-stats
 
     - name: Upload Build Outputs
       uses: actions/upload-artifact@v4

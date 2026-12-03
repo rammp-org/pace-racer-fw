@@ -2,6 +2,11 @@ name: Build
 
 on: [pull_request]
 
+# A new push to a PR cancels that PR's run still in progress, instead of both running.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 env:
   APP_NAME: "Pace Racer FW"
   IDF_TARGET: 'esp32s3'
@@ -18,13 +23,32 @@ jobs:
     - name: Checkout repo
       uses: actions/checkout@v5
 
+    # The ESP-IDF image already compiles through ccache; this keeps its cache between
+    # runs. The build directory and flags are the same every run, so a hit is the object
+    # a cold build would make. A PR restores its own last cache, else main's (written by
+    # package_main.yml).
+    - name: Compiler cache
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/ccache
+        key: ccache-${{ env.IDF_TARGET }}-${{ env.IDF_VERSION }}-main-${{ github.run_id }}
+        restore-keys: ccache-${{ env.IDF_TARGET }}-${{ env.IDF_VERSION }}-main-
+
     - name: Build main
       uses: espressif/esp-idf-ci-action@v1
       with:
         esp_idf_version: ${{ env.IDF_VERSION }}
         path: "."
         target: ${{ env.IDF_TARGET }}
+        extra_docker_args: -v ${{ runner.temp }}/ccache:/ccache -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=500M
+        command: ccache --zero-stats && idf.py build && ccache --show-stats
 
+  # Its own job so its two builds (PR head and base) run beside the other builds.
+  size-delta:
+
+    runs-on: ubuntu-latest
+
+    steps:
     - name: Determine Size Delta
       uses: esp-cpp/esp-idf-size-delta@v1
       with:
@@ -52,9 +76,19 @@ jobs:
     - name: Checkout repo
       uses: actions/checkout@v5
 
+    # One compiler cache per example: each builds in its own directory with its own sdkconfig.
+    - name: Compiler cache
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/ccache
+        key: ccache-${{ env.IDF_TARGET }}-${{ env.IDF_VERSION }}-${{ matrix.example_path }}-${{ github.run_id }}
+        restore-keys: ccache-${{ env.IDF_TARGET }}-${{ env.IDF_VERSION }}-${{ matrix.example_path }}-
+
     - name: Build example
       uses: espressif/esp-idf-ci-action@v1
       with:
         esp_idf_version: ${{ env.IDF_VERSION }}
         path: ${{ matrix.example_path }}
         target: ${{ env.IDF_TARGET }}
+        extra_docker_args: -v ${{ runner.temp }}/ccache:/ccache -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=500M
+        command: ccache --zero-stats && idf.py build && ccache --show-stats
