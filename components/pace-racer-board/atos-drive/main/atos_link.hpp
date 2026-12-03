@@ -29,23 +29,29 @@
 // task's tick) and restarts the ethernet driver, then the chip, when the
 // board's own network has died.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 
 #include <esp_heap_caps.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
+#include "health.hpp"
 #include "link_watch.hpp"
 #include "logger.hpp"
 #include "net_monitor.hpp"
 #include "pace-racer-board.hpp"
 #include "rtps/communication/EsppTransport.hpp" // the transport's default task configs
 #include "rtps/entities/Domain.hpp" // sizeof(rtps::Domain): the participant's largest single allocation
+#include "rtps/utils/Diagnostics.hpp"
 #include "rtps_interface.hpp"
 #include "rtps_participant.hpp"
 #include "rtps_pubsub.hpp"
@@ -90,10 +96,52 @@ struct Counters {
 /// The RTPS reactor task's stack (D50; espp/rtps default 8192).
 inline constexpr size_t kReactorStackBytes = 4096;
 
+/// The tasks a participant runs, by the names espp/rtps gives them.
+inline constexpr const char *kRtpsTasks[] = {"rtps_protocol", "rtps_reactor", "rtps_worker_0",
+                                             "rtps_worker_1", "rtps_job_retry"};
+inline constexpr size_t kRtpsTaskCount = sizeof(kRtpsTasks) / sizeof(kRtpsTasks[0]);
+
+/// What the link task samples from the running participant every kSampleMs,
+/// for the PACE?net and PACE?stacks replies (health.hpp). Only the link task
+/// touches the participant: it alone starts and stops it. A value stays at its
+/// last sample while the participant is down; -1 = never sampled.
+struct Occupancy {
+  std::atomic<int32_t> participants{-1};  ///< remote participants in the engine's table
+  std::atomic<int32_t> cmd_writers{-1};   ///< remote writers matched to the command reader
+  std::atomic<int32_t> tune_writers{-1};  ///< and to the tuning reader
+  std::atomic<int32_t> state_readers{-1}; ///< remote readers matched to the state writer
+  std::atomic<int32_t> stack_unused[kRtpsTaskCount] = {-1, -1, -1, -1, -1};
+};
+
+// espp::RtpsParticipant has no accessor for the engine's remote-participant
+// table, the pool a full LAN exhausts first; the engine's own counter is
+// public (rtps::Participant::getRemoteParticipantCount(), mutex-guarded). Same
+// explicit-instantiation borrow as foc_sampler.hpp's BldcDriver ones
+// ([temp.explicit]: access checks do not apply there). TODO: an upstream
+// RtpsParticipant::stats() and delete this.
+rtps::Participant *borrow_engine(const espp::RtpsParticipant &p);
+template <auto Member> struct EngineBorrower {
+  friend rtps::Participant *borrow_engine(const espp::RtpsParticipant &p) { return p.*Member; }
+};
+template struct EngineBorrower<&espp::RtpsParticipant::participant_>;
+
 /// Heap floor for a rebuild on silence: below this much free internal heap
 /// (with the participant up; the board idles near 34 KB, D46) something else is
 /// eating the heap, or rebuilds are leaking, and the backstop waits.
 inline constexpr size_t kRebuildMinFreeBytes = 16 * 1024;
+/// Free internal heap a bring-up must leave over what the last participant
+/// measured (R9). That measure is the difference in free heap across a
+/// teardown, which undercounts what the bring-up peaks at (discovery arrives
+/// while it allocates, and the receive path takes a 1472 B buffer per
+/// datagram), and a failed `new` in there aborts: exceptions are off. 4 KB
+/// was the margin when both chair wheels panicked on 2026-12-02. About 130 KB
+/// is free with the participant down and it took about 80 KB, so 16 KB costs
+/// nothing in normal use.
+inline constexpr size_t kBringUpMarginBytes = 16 * 1024;
+/// While the heap cannot take a participant, look again this often. The check
+/// walks the heap for its largest block with interrupts masked on this core,
+/// and the link task ticks at 50 Hz.
+inline constexpr uint32_t kHeapRecheckMs = 1000;
 
 class Link {
 public:
@@ -172,8 +220,33 @@ public:
     return ip_;
   }
   const Counters &counters() const { return counters_; }
+  const Occupancy &occupancy() const { return occupancy_; }
+
+  /// The RTPS part of the PACE?net reply (any thread: atomics only).
+  void fill(health::Net &n) const {
+    n.rtps_up = up_.load(std::memory_order_relaxed);
+    n.restarts = counters_.restarts.load(std::memory_order_relaxed);
+    n.rebuilds = counters_.rebuilds.load(std::memory_order_relaxed);
+    n.rx_cmd = counters_.rx.load(std::memory_order_relaxed);
+    n.rx_tune = counters_.rx_tune.load(std::memory_order_relaxed);
+    n.tx_ok = counters_.tx_ok.load(std::memory_order_relaxed);
+    n.tx_fail = counters_.tx_fail.load(std::memory_order_relaxed);
+    n.overrun = counters_.overrun.load(std::memory_order_relaxed);
+    n.cmd_matched = counters_.cmd_matched.load(std::memory_order_relaxed);
+    n.state_matched = counters_.state_matched.load(std::memory_order_relaxed);
+    n.participants = occupancy_.participants.load(std::memory_order_relaxed);
+    n.participants_max = rtps::Config::SPDP_MAX_NUMBER_FOUND_PARTICIPANTS;
+    n.cmd_writers = occupancy_.cmd_writers.load(std::memory_order_relaxed);
+    n.tune_writers = occupancy_.tune_writers.load(std::memory_order_relaxed);
+    n.state_readers = occupancy_.state_readers.load(std::memory_order_relaxed);
+    n.proxies_max = rtps::Config::NUM_WRITER_PROXIES_PER_READER;
+    n.unexpected_sn = rtps::Diagnostics::StatefulReader::sfr_unexpected_sn.load();
+    n.history_drops = rtps::Diagnostics::Writer::history_overwrite_drops.load();
+  }
 
 private:
+  static constexpr uint32_t kSampleMs = 5000;
+
   bool tick(std::mutex &m, std::condition_variable &cv) {
     static auto next = std::chrono::steady_clock::now();
     counters_.ticks.fetch_add(1, std::memory_order_relaxed);
@@ -198,6 +271,8 @@ private:
       if (suspended_.load() || ip.empty() || cfg_.axis == rammp::AxisId::UNASSIGNED) {
         want_up_ = false;
         retry_pending_ = false;
+      } else if (heap_wait_logged_ && now_ms() - heap_checked_ms_ < kHeapRecheckMs) {
+        // Checked less than a second ago and it did not fit: not yet.
       } else if (heap_fits_participant()) {
         want_up_ = false;
         heap_wait_logged_ = false;
@@ -209,19 +284,31 @@ private:
           retry_from_ms_ = now_ms();
         }
         next = std::chrono::steady_clock::now();
-      } else if (!heap_wait_logged_) {
-        heap_wait_logged_ = true;
-        logger_->warn("atos: RTPS stays down until the heap can hold it (free {} largest {}; "
-                      "needs free {} + 4096 and a {} B block)",
-                      heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), participant_bytes_,
-                      sizeof(rtps::Domain) + 256);
+      } else {
+        heap_checked_ms_ = now_ms();
+        if (!heap_wait_logged_) {
+          heap_wait_logged_ = true;
+          logger_->warn("atos: RTPS stays down until the heap can hold it (free {} largest {}; "
+                        "needs free {} + {} and a {} B block)",
+                        heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), participant_bytes_,
+                        kBringUpMarginBytes, sizeof(rtps::Domain) + 256);
+        }
       }
     }
     watch_silence(now_ms());
+    if (participant_ && now_ms() - sampled_ms_ >= kSampleMs)
+      sample_participant(now_ms());
 
     if (publisher_ && cfg_.state_fn) {
-      if (publisher_->publish(cfg_.state_fn())) {
+      // With the cable out the address stays for up to 120 s
+      // (CONFIG_ESP_NETIF_LOST_IP_TIMER) and so does the participant, and
+      // every send lwIP refuses costs an error line and a heap string inside
+      // espp's socket, under the facade's, the writer's and the transport's
+      // mutexes (espp audit E8). Nothing can leave anyway: skip the publish.
+      if (!espp::PaceRacerBoard::get().ethernet_link_up()) {
+        counters_.tx_fail.fetch_add(1, std::memory_order_relaxed);
+      } else if (publisher_->publish(cfg_.state_fn())) {
         counters_.tx_ok.fetch_add(1, std::memory_order_relaxed);
       } else {
         counters_.tx_fail.fetch_add(1, std::memory_order_relaxed);
@@ -311,7 +398,7 @@ private:
   /// time it was torn down (0 = not measured yet, only the Domain is checked).
   bool heap_fits_participant() const {
     return heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) >= sizeof(rtps::Domain) + 256 &&
-           heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= participant_bytes_ + 4096;
+           heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= participant_bytes_ + kBringUpMarginBytes;
   }
 
   bool bring_up(const std::string &ip) {
@@ -374,11 +461,59 @@ private:
     counters_.restarts.fetch_add(1, std::memory_order_relaxed);
     logger_->info("atos: up on {} as {} (cmd '{}', state '{}', tuning '{}')", ip, axis.segment,
                   axis.command.name, axis.state.name, axis.tuning.name);
+    tasks_lookups_ = 2; // at the next two samples, so a task created late is found
+    sampled_ms_ = (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count();
+    up_.store(true, std::memory_order_relaxed);
     return true;
+  }
+
+  /// The participant's task handles, by name. A name lookup holds the kernel
+  /// lock with interrupts masked, so it runs twice after a participant comes
+  /// up, only with the drive stopped, and never from a poll: the handles are
+  /// then good until this task tears the participant down.
+  void find_rtps_tasks() {
+    for (size_t i = 0; i < kRtpsTaskCount; i++)
+      if (!rtps_tasks_[i])
+        rtps_tasks_[i] = xTaskGetHandle(kRtpsTasks[i]);
+  }
+
+  /// Table occupancy and stack marks of the running participant (link task).
+  void sample_participant(uint32_t now) {
+    sampled_ms_ = now;
+    if (!participant_)
+      return;
+    if (tasks_lookups_ > 0) {
+      const Drive d = cfg_.drive_fn ? cfg_.drive_fn() : Drive{};
+      if (linkwatch::drive_stopped(d.state, d.console_drive)) {
+        tasks_lookups_--;
+        find_rtps_tasks();
+      }
+    }
+    const auto &axis = rammp::axis(cfg_.axis);
+    if (rtps::Participant *engine = borrow_engine(*participant_))
+      occupancy_.participants.store((int32_t)engine->getRemoteParticipantCount(),
+                                    std::memory_order_relaxed);
+    occupancy_.cmd_writers.store((int32_t)participant_->matched_writers(axis.command.name),
+                                 std::memory_order_relaxed);
+    occupancy_.tune_writers.store((int32_t)participant_->matched_writers(axis.tuning.name),
+                                  std::memory_order_relaxed);
+    occupancy_.state_readers.store((int32_t)participant_->matched_readers(axis.state.name),
+                                   std::memory_order_relaxed);
+    for (size_t i = 0; i < kRtpsTaskCount; i++)
+      if (rtps_tasks_[i])
+        occupancy_.stack_unused[i].store((int32_t)uxTaskGetStackHighWaterMark(rtps_tasks_[i]),
+                                         std::memory_order_relaxed);
   }
 
   void tear_down() {
     if (participant_) {
+      // The last word on this participant's stacks and tables, then forget
+      // its task handles: they die with it.
+      sample_participant(sampled_ms_);
+      std::fill(std::begin(rtps_tasks_), std::end(rtps_tasks_), nullptr);
+      up_.store(false, std::memory_order_relaxed);
       // Stop first: reader callbacks live on the participant until it stops.
       participant_->stop();
     }
@@ -399,6 +534,7 @@ private:
   bool want_up_{false};                 ///< bring the participant up when the hold and the heap allow
   bool heap_wait_logged_{false};
   size_t participant_bytes_{0};         ///< heap the last teardown freed
+  uint32_t heap_checked_ms_{0};         ///< when the heap last failed the bring-up check
   bool retry_pending_{false};           ///< a bring-up failed: wait 5 s before the next
   uint32_t retry_from_ms_{0};
   linkwatch::Watch watch_;
@@ -410,6 +546,12 @@ private:
   std::unique_ptr<espp::Task> task_;
   std::unique_ptr<netmon::Monitor> monitor_;
   Counters counters_;
+  Occupancy occupancy_;
+  std::atomic<bool> up_{false}; ///< participant_ != nullptr, for other threads
+  // Link task only.
+  TaskHandle_t rtps_tasks_[kRtpsTaskCount] = {};
+  uint8_t tasks_lookups_{0};
+  uint32_t sampled_ms_{0};
 };
 
 } // namespace atoslink

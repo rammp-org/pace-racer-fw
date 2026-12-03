@@ -191,6 +191,20 @@ inline constexpr bool kTripLeaky = false;
 inline constexpr int kTripFastConversions = 0;
 #endif
 
+/// Whether the board keeps its console quiet unless asked (R7). The chair's
+/// wheels are sealed: nobody reads their UART or their 10 Hz CSV, and at
+/// 115200 baud every byte printed there is 87 us that the printing task spends
+/// waiting. So on hub20 the CSV stream starts off ('sq 0' turns it on; every
+/// host tool already sends 'sq 1' when it connects), and once boot is over no
+/// task waits for the UART: a print puts what fits into its 128-byte FIFO and
+/// drops the rest there ('uq 0' goes back to waiting). USB and ethernet
+/// consoles get everything either way. Bench profiles keep the old behaviour.
+#if defined(ATOS_MOTOR_HUB20)
+inline constexpr bool kQuietConsole = true;
+#else
+inline constexpr bool kQuietConsole = false;
+#endif
+
 /// Hall speed-loop gains (A/rpm, A/rpm-s) for a wheel: hub20 carries an entry per drive
 /// wheel, every other profile and an unassigned axis get the profile's kSpeedKpHall /
 /// kSpeedKiHall. Axis numbers are rammp::AxisId (2 = drive_left, 3 = drive_right).
@@ -243,7 +257,7 @@ inline constexpr float kTuneKiMinRpm = 0.0f, kTuneKiMaxRpm = 4.0f;   // A/rpm-s
 inline constexpr float kTunePllMinHz = 0.5f, kTunePllMaxHz = 50.0f;
 
 // Firmware version reported in MotorState (major<<24 | minor<<16 | patch).
-inline constexpr uint32_t kFwVersion = (0u << 24) | (4u << 16) | 15u;
+inline constexpr uint32_t kFwVersion = (0u << 24) | (4u << 16) | 21u;
 
 // Conversions.
 inline constexpr float kPi = 3.14159265358979f;

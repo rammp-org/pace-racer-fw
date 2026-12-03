@@ -1,0 +1,60 @@
+test,run,console_sampler,wheel,fw,event,t_s,est,detail,heap_free_B,heap_min_B
+T1b,before-run,on,drive_right,0.4.15,console session,11.4,2026-12-02T23:44:32.7,replied,51552,44420
+T1b,before-run,on,drive_left,0.4.15,console session,71.5,2026-12-02T23:45:32.8,replied,52124,14912
+T1b,before-run,on,drive_right,0.4.15,console session,131.7,2026-12-02T23:46:32.0,replied,51688,44420
+T1b,before-run,on,drive_left,0.4.15,console session,191.9,2026-12-02T23:47:33.2,replied,52136,14912
+T1b,before-run,on,drive_right,0.4.15,console session,252.1,2026-12-02T23:48:33.4,replied,51684,44420
+T1b,before-run,on,drive_left,0.4.15,console session,312.3,2026-12-02T23:49:33.6,replied,52036,14912
+T1b,before-run,on,drive_right,0.4.15,console session,372.5,2026-12-02T23:50:33.8,replied,51568,44420
+T1b,before-run,on,drive_left,0.4.15,console session,434.0,2026-12-02T23:51:35.2,replied,31212,8188
+T1b,before-run,on,drive_left,0.4.15,reset,437.4,2026-12-02T23:51:38.6,PANIC,,
+T1b,before-run,on,drive_right,0.4.15,console session,493.9,2026-12-02T23:52:35.2,replied,47012,44420
+T1b,before-run,on,drive_left,0.4.15,console session,553.1,2026-12-02T23:53:34.4,replied,52176,46408
+T1b,phase C,on,drive_left,0.4.15,console session,48.1,2026-12-03T00:49:39.8,replied,52196,44124
+T1b,phase C,on,drive_right,0.4.15,console session,108.1,2026-12-03T00:50:39.9,no reply,,
+T1b,phase C,on,drive_right,0.4.15,reset,109.9,2026-12-03T00:50:41.6,PANIC,,
+T1b,phase C,on,drive_left,0.4.15,console session,168.3,2026-12-03T00:51:40.0,replied,52172,44124
+T1b,phase C,on,drive_right,0.4.15,console session,228.4,2026-12-03T00:52:40.1,replied,51936,46756
+T1b,phase C,on,drive_left,0.4.15,console session,288.6,2026-12-03T00:53:40.3,replied,52172,44124
+T1b,phase C,on,drive_right,0.4.15,console session,348.7,2026-12-03T00:54:40.4,replied,51984,46668
+T1b,phase C,on,drive_left,0.4.15,console session,408.8,2026-12-03T00:55:40.6,replied,52168,44124
+T1b,phase C,on,drive_right,0.4.15,console session,468.9,2026-12-03T00:56:40.7,replied,51976,46364
+T1b,phase C,on,drive_left,0.4.15,console session,529.1,2026-12-03T00:57:40.8,replied,51968,44124
+T1b,phase C,on,drive_right,0.4.15,console session,589.2,2026-12-03T00:58:40.9,replied,51992,34404
+T1b,after-run,on,drive_right,0.4.15,console session,21.4,2026-12-03T02:42:53.2,replied,51208,45788
+T1b,after-run,on,drive_left,0.4.19,console session,81.5,2026-12-03T02:43:53.3,replied,40412,35656
+T1b,after-run,on,drive_right,0.4.15,console session,141.6,2026-12-03T02:44:53.4,replied,51352,45300
+T1b,after-run,on,drive_left,0.4.19,console session,201.7,2026-12-03T02:45:53.5,replied,40420,35656
+T1b,after-run,on,drive_right,0.4.15,console session,261.8,2026-12-03T02:46:53.6,replied,51684,44664
+T1b,after-run,on,drive_left,0.4.19,console session,321.9,2026-12-03T02:47:53.7,replied,40420,35656
+T1b,after-run,on,drive_right,0.4.15,console session,382.0,2026-12-03T02:48:53.8,replied,51160,44664
+T1b,after-run,on,drive_left,0.4.19,console session,442.1,2026-12-03T02:49:53.9,replied,40836,35656
+T1b,after-run,on,drive_right,0.4.15,console session,502.2,2026-12-03T02:50:54.0,replied,51132,44664
+T1b,after-run,on,drive_left,0.4.19,console session,562.3,2026-12-03T02:51:54.1,replied,40328,35656
+T5,before-run,on,drive_left,0.4.15,console session,26.6,2026-12-02T23:33:31.2,no reply,,
+T5,before-run,on,drive_left,0.4.15,reset,28.0,2026-12-02T23:33:32.7,PANIC,,
+T5,before-run,on,drive_right,0.4.15,console session,86.7,2026-12-02T23:34:31.3,no reply,,
+T5,before-run,on,drive_right,0.4.15,reset,88.0,2026-12-02T23:34:32.7,PANIC,,
+T5,before-run,on,drive_left,0.4.15,console session,146.7,2026-12-02T23:35:31.4,no reply,,
+T5,before-run,on,drive_left,0.4.15,reset,149.0,2026-12-02T23:35:33.7,PANIC,,
+T5,before-run,on,drive_right,0.4.15,console session,206.8,2026-12-02T23:36:31.4,no reply,,
+T5,before-run,on,drive_right,0.4.15,reset,210.0,2026-12-02T23:36:34.6,PANIC,,
+T5,before-run,on,drive_left,0.4.15,console session,266.8,2026-12-02T23:37:31.5,no reply,,
+T5,before-run,on,drive_left,0.4.15,reset,269.0,2026-12-02T23:37:33.7,PANIC,,
+T5,phase C,on,drive_right,0.4.15,console session,55.4,2026-12-03T00:44:39.7,no reply,,
+T5,phase C,on,drive_right,0.4.15,reset,57.4,2026-12-03T00:44:41.6,PANIC,,
+T5,phase C,on,drive_left,0.4.15,console session,115.5,2026-12-03T00:45:39.7,no reply,,
+T5,phase C,on,drive_left,0.4.15,reset,117.4,2026-12-03T00:45:41.7,PANIC,,
+T5,phase C,on,drive_right,0.4.15,console session,175.5,2026-12-03T00:46:39.7,no reply,,
+T5,phase C,on,drive_right,0.4.15,reset,177.4,2026-12-03T00:46:41.6,PANIC,,
+T5,phase C,on,drive_left,0.4.15,console session,235.5,2026-12-03T00:47:39.7,no reply,,
+T5,phase C,on,drive_left,0.4.15,reset,237.4,2026-12-03T00:47:41.6,PANIC,,
+T5,phase C,on,drive_right,0.4.15,console session,295.5,2026-12-03T00:48:39.7,no reply,,
+T5,phase C,on,drive_right,0.4.15,reset,297.4,2026-12-03T00:48:41.6,PANIC,,
+T5,after-run,on,drive_left,0.4.19,console session,18.0,2026-12-03T02:23:51.2,replied,40868,30208
+T5,after-run,on,drive_right,0.4.15,console session,78.0,2026-12-03T02:24:51.3,no reply,,
+T5,after-run,on,drive_right,0.4.15,reset,80.4,2026-12-03T02:24:53.6,PANIC,,
+T5,after-run,on,drive_left,0.4.19,console session,138.2,2026-12-03T02:25:51.5,replied,39356,30208
+T5,after-run,on,drive_right,0.4.15,console session,198.3,2026-12-03T02:26:51.5,no reply,,
+T5,after-run,on,drive_right,0.4.15,reset,200.4,2026-12-03T02:26:53.6,PANIC,,
+T5,after-run,on,drive_left,0.4.19,console session,258.5,2026-12-03T02:27:51.8,replied,40860,30208

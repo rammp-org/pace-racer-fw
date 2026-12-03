@@ -1,0 +1,3 @@
+wheel,fw,from_est,to_est,hours,pace_polls,pace_answered,resets,uptime_first_s,uptime_last_s,ping_sent,ping_lost,console_sessions,sessions_with_reply,heap_min_first_B,heap_min_last_B,heap_free_min_B,heap_free_max_B,stack_marks_changed,rtps_restarts_first,rtps_restarts_last,rtps_tx_fail_last,spdp_heard,spdp_interval_max_s
+drive_left,0.4.20,2026-12-03T03:16:49.6,2026-12-03T08:00:29.6,4.73,1703,1703,0,818,17838,17037,0,142,142,26136,26136,38488,40704,0,4,4,0,8511,2.03
+drive_right,0.4.20,2026-12-03T03:16:49.6,2026-12-03T08:00:29.6,4.73,1703,1703,0,61,17080,17037,0,142,142,30200,30200,38712,40804,0,1,1,0,8513,2.01

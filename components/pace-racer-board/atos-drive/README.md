@@ -15,7 +15,6 @@ encoder commutation, guards and console are the parent's. Added:
 | `main/link_watch.hpp` | when to rebuild the participant because MotorCommands stopped (D47) |
 | `main/net_watch.hpp` | when the board's own network is dead: receive silence, a stalled tcpip thread or link task (D48) |
 | `main/net_monitor.hpp` | the network watchdog's task: counts received frames, probes, restarts the driver or reboots, leaves a breadcrumb (D48) |
-| `cmake/espp_rtps_receive_buffer.cmake` | builds espp/rtps with a 1472 B per-datagram receive buffer instead of 8 KB (D50) |
 | `main/drive_supervisor.hpp` | the state machine, watchdog, limits, and the MotorCommand -> FOC mapping |
 | `main/hall_drive.hpp` | hall commutation; the speed for the loop comes from a 5 Hz tracking loop on the step count |
 | `main/atos_drive.cpp` | the parent app plus hooks, the supervisor task, feedback guards, and the ATOS console commands |
@@ -105,6 +104,68 @@ which is why discovery is a host question with a unicast answer rather than
 mDNS. On this Mac bind to the dock interface for 169.254 targets (the tool
 does) or Tailscale swallows the traffic.
 
+## Health reports (2026-12-02)
+
+Three more questions on the discovery port, each answered like `PACE?` with one
+JSON line by unicast (`main/health.hpp`). Read-only, no TCP session, so a soak
+logger can poll them while the MIB drives and a console client is connected:
+
+```
+tools/eth_link.py drive_left health         # all three, merged
+echo -n 'PACE?health' | nc -u -w1 <ip> 5556  # or by hand
+```
+
+| question | what comes back |
+| --- | --- |
+| `PACE?health` | `heap` free / min / largest block; `boot` reset reason and resets since power-on (sw, panic, wdt, brownout; RTC memory); `drive` state, mode, fault, command age, longest time between two supervisor ticks (10 ms nominal); `sampler` samples and late samples since boot, longest ISR, FOC-task runs, longest FOC computation, and `foc_period_max_us`, which reads 0 on fw 0.4.19 (the measurement inside the FOC task was taken out before the image went on the chair); `cmd` MotorCommands received, streams, longest gap inside a stream ever and in the last 10 to 20 s, gaps over half the watchdog and over the watchdog, oldest command the drive ran on while ARMED, sequence numbers lost and reordered, watchdog trips; `console` CSV stream off, prints wait for the UART, bytes its FIFO refused |
+| `PACE?net` | `net` link, lease, frames received, of those unicast to this board, frames sent, send errors, silence, probes, driver restarts, reboot streak, cause; `w5500` the latest register snapshot and its age; `last_net_reset_w5500` the one the last watchdog reboot left; `rtps` up, restarts, rebuilds, samples in and out, refused sends, matched endpoints, remote participants in the table and its size, writers matched to the command and tuning readers, readers matched to the state writer, the proxy pool size, espp's `sfr_unexpected_sn` and `history_overwrite_drops` |
+| `PACE?stacks` | bytes never used of every long-lived task's stack and of the five RTPS tasks (-1: no such task now, or not read yet); `age_s` is how old the reading is: the stacks are read at most every 5 s and only while the bridge is Hi-Z, -1 = never |
+
+Each reply starts with `reply`, `version`, `axis`, `axis_name`, `mac`,
+`uptime_s`, and fits one Ethernet frame (the host test checks 1400 B with every
+counter at its largest). Firmware older than this answers all three with the
+plain `PACE?` reply, which has no `reply` key.
+
+Cost on the board. The sampler ISR and the FOC task have no source change
+against fw 0.4.15;
+the supervisor a few integer operations per received MotorCommand, inside the
+lock it already takes; the ethernet input and output paths one counter each
+and a 6-byte compare per received frame. Everything else runs when a host asks, on the
+discovery task (priority 4), and reads atomics. Two things mask interrupts and
+are kept away from a driven motor: task-name lookups (done once at the end of
+boot, and by the link task when it brings a participant up) and the walk for
+the largest free block (only while the bridge is Hi-Z and at most every 10 s;
+`largest_age_s` says how old the figure is, and it stays 0 until the first
+walk). Stack marks are re-read at most every 5 s, RTPS occupancy is sampled by
+the link task every 5 s.
+
+The network watchdog reads 20 W5500 registers (about 1 ms of SPI, on its own
+task, under the driver's lock) at start, at the first probe of a silence,
+before a driver restart and before a reboot. The last one goes into the RTC
+breadcrumb and the next boot logs it. As the driver leaves a healthy chip:
+`ver` 04, `shar` the ethernet MAC, `s0_sr` 42, both buffers 16 KB, `phycfgr`
+bit 0 set. A chip that reset itself reads `shar` 000000000000, `s0_sr` 00 and
+2 KB buffers; one that is configured and still silent points at the cable,
+the switch or the receive task instead.
+
+A sealed wheel keeps its console quiet (hub20 only, `motor::kQuietConsole`):
+the 10 Hz CSV stream starts off (`sq 0` turns it on; the host tools already
+send `sq 1` when they connect), and once boot is over no task waits for the
+115200 baud UART. A print puts what fits into the UART's 128-byte FIFO and
+drops the rest there, counted in `console.uart_dropped`; `uq 0` goes back to
+waiting for every byte, for a bench session on the UART tap. The boot log is
+complete on the UART either way, and the USB console always gets everything.
+
+The ethernet console (tcp :5555) mirrors stdout through a fixed 4 KB ring that
+is part of the link object from boot (`log_ring.hpp`): 5.1 KB with the frame
+buffer, whatever is printed and whether or not a client is connected, and no
+allocation on the printing task. A client that reads keeps up and gets
+everything; when the ring fills the oldest bytes go, counted in
+`console.log_dropped` (`PACE?health`), and `console.log_peak` is the most that
+ever waited. A client whose socket takes nothing for 2 s is disconnected.
+stdout is line-buffered (256 B), so a `printf` or `ESP_LOGx` line reaches the
+sinks as one write and not one per character.
+
 ## Driving it
 
 The MIB, or `tests/host_mib/mib_stub`, streams `MotorCommand` at 10..50 Hz.
@@ -121,13 +182,18 @@ MIB that is simply off costs one rebuild a minute or so. Each rebuild logs one
 `atos: no MotorCommand for ...; RTPS rebuild #n` line; the count is
 `rebuilds=` in `atos` and `rtps_rebuilds` in the ethernet info and the PACE?
 reply. It holds off while free internal heap is under 16 KB, and a bring-up
-waits until the heap has a block for the 28.7 KB `rtps::Domain`.
+waits until the heap has a block for the 28.7 KB `rtps::Domain` and 16 KB
+free over what the last participant took (checked once a second while it
+waits).
 
-espp/rtps receives every datagram into a buffer it allocates per receive.
-espp sizes it at 8 KB; `cmake/espp_rtps_receive_buffer.cmake` cuts it to
-1472 B, the most one Ethernet frame can carry, since lwIP here does not
-reassemble fragments. The participant's reactor task runs on a 4096 B stack
-instead of espp's 8192 B. Both give heap back for the watchdog below (D50).
+espp/rtps receives into a 1472 B buffer, the most one Ethernet frame can
+carry, since lwIP here does not reassemble fragments
+(`CONFIG_RTPS_RECEIVE_BUFFER_SIZE`). Since espp 1.5.0 (fw 0.4.19) the socket
+reactor keeps one such buffer per receive worker; before that espp allocated
+one for every datagram, 8 KB until D50 patched it to 1472 B, and a failed
+allocation aborted the firmware: pace-racer-fw#31, and the stress run of
+2026-12-02. The participant's reactor task runs on a 4096 B stack instead of
+espp's 8192 B (D50).
 `atos` prints how much of each RTPS task's stack, and `netwd`'s, was never
 used (`stack unused ...`).
 
@@ -147,6 +213,14 @@ silence, probes, driver restarts, streak) and `core_dump`. `atos` ends with a
 `netwd` field. The task watchdog now resets the chip instead of only printing
 (`CONFIG_ESP_TASK_WDT_PANIC`, 10 s), so a starved core leaves a core dump that
 module 4 reads over ethernet.
+
+Received frames have a budget (`netwatch::RxBudget`, in the same input hook):
+250 a second with a burst of 250 go on to lwIP, and a frame over that is
+dropped in the W5500 driver's receive task, which then sleeps one tick. The
+MIB's frames (the DHCP server's address) are never dropped there. `rx_shed` in
+`PACE?net` counts the drops; it stays 0 on a chair with nothing flooding it.
+While it climbs, anything else that talks to the wheel loses frames too:
+`PACE?`, ping, the console and an OTA from a host.
 
 Limits: a `torque_limit` / `vel_limit` of 0 is the ceiling in `motor_params.hpp`.
 `accel_limit` 0 is a step, unless the profile has an acceleration ceiling
@@ -274,7 +348,7 @@ loop is tracking, 0 outside a speed loop. Verified on drive_left: `hv 20` at
 - Two boards on one network; induced VDS/thermal/sampler faults; any load.
 - The hub motor: quadrature encoder source (PCNT) with hall-edge sync, R/L
   measurement, current-loop retune. `ATOS_MOTOR=hub20` only swaps constants.
-- `fw_version` is a constant in `motor_params.hpp` (0.2.0 with the tuning topic, 0.3.0 with true-zero gains, 0.3.2 with the hub20 15 A boot cap and halved speed Kp, 0.4.0 with the hub20 30 A peak budget, VDS 0.20 V and 50 Hz MotorState, 0.4.1 with the hub20 150 rpm/s accel ceiling and 2 A/ms iq slew, 0.4.2 with the hub20 1 ms soft trip, 0.4.3 with hub20 VDS 0.30 V, 0.4.4 with the rest-hold settle/pull-back fix and the railed fast trip, 0.4.5 with the hub20 per-wheel speed gains, 2 Hz hall tracking and 22 V current loop (D44, 0.4.6 with the sampler ISR at interrupt priority 2 and in IRAM, atomic duty writes and the USB stdout drain), 0.4.7 with the flatbot hall PLL at 3 Hz, 0.4.8 with espp/rtps 1.4 and RTPS peers limited to espp boards, 0.4.9 with one hub20 hall speed tune for both drive wheels, Kp 0.7 / Ki 0.6 (D45), 0.4.10 with every espp component on 1.4.3, RTPS sized back into the wheel's heap, the reset reason in the ethernet info and an ethernet OTA that frees the RTPS heap first (D46), 0.4.11 with the hall stall guard at 2 s and 0.8x the current cap, 0.4.12 with the RTPS rebuild when MotorCommands stop (D47), 0.4.13 with the network watchdog, the reboot-on-task-watchdog and the core dump over ethernet (D48), 0.4.14 with the rtps_protocol stack at 6144 B (D49), 0.4.15 with a 1472 B RTPS receive buffer, a 4096 B rtps_reactor stack and every RTPS task's and netwd's unused stack in `atos` (D50)); no git stamp yet.
+- `fw_version` is a constant in `motor_params.hpp` (0.2.0 with the tuning topic, 0.3.0 with true-zero gains, 0.3.2 with the hub20 15 A boot cap and halved speed Kp, 0.4.0 with the hub20 30 A peak budget, VDS 0.20 V and 50 Hz MotorState, 0.4.1 with the hub20 150 rpm/s accel ceiling and 2 A/ms iq slew, 0.4.2 with the hub20 1 ms soft trip, 0.4.3 with hub20 VDS 0.30 V, 0.4.4 with the rest-hold settle/pull-back fix and the railed fast trip, 0.4.5 with the hub20 per-wheel speed gains, 2 Hz hall tracking and 22 V current loop (D44, 0.4.6 with the sampler ISR at interrupt priority 2 and in IRAM, atomic duty writes and the USB stdout drain), 0.4.7 with the flatbot hall PLL at 3 Hz, 0.4.8 with espp/rtps 1.4 and RTPS peers limited to espp boards, 0.4.9 with one hub20 hall speed tune for both drive wheels, Kp 0.7 / Ki 0.6 (D45), 0.4.10 with every espp component on 1.4.3, RTPS sized back into the wheel's heap, the reset reason in the ethernet info and an ethernet OTA that frees the RTPS heap first (D46), 0.4.11 with the hall stall guard at 2 s and 0.8x the current cap, 0.4.12 with the RTPS rebuild when MotorCommands stop (D47), 0.4.13 with the network watchdog, the reboot-on-task-watchdog and the core dump over ethernet (D48), 0.4.14 with the rtps_protocol stack at 6144 B (D49), 0.4.15 with a 1472 B RTPS receive buffer, a 4096 B rtps_reactor stack and every RTPS task's and netwd's unused stack in `atos` (D50), 0.4.16 with the health reports on the discovery port and the W5500 register snapshot, 0.4.19 with the ethernet console on a fixed 4 KB ring, line-buffered stdout, espp rtps/socket/thread_pool/task 1.5.0, the rtps_protocol stack at 8192 B and no pool-limit print, 0.4.20 with the receive budget in the W5500 input hook, 0.4.21 with `PACE?stacks` keeping no task handle (0.4.19 and 0.4.20 panic on it after an OTA), the self-confirm threads under their own names and the service task's receive buffer out of its logging path; 0.4.17 and 0.4.18 were hardening branches that did not ship); no git stamp yet.
 - espp on the board keeps reader proxies of dead host participants (one extra
   copy of every sample per MIB restart). Needs a fix in espp itself.
 - espp gives an ESP32 participant the same GUID on every boot (from the MAC),

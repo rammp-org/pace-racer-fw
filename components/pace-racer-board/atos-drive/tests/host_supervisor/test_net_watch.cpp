@@ -243,7 +243,79 @@ void clock_wrap() {
 
 } // namespace
 
+// ---- the receive budget -------------------------------------------------------
+
+/// Frames at `pps` for `ms`, starting at `t`; how many the budget lets on.
+static uint32_t offer(netwatch::RxBudget &b, uint32_t &t, uint32_t pps, uint32_t ms) {
+  uint32_t passed = 0;
+  uint64_t sent = 0;
+  for (uint32_t i = 0; i < ms; i++, t++)
+    for (; sent * 1000 < (uint64_t)(i + 1) * pps; sent++)
+      passed += b.take(t) ? 1 : 0;
+  return passed;
+}
+
+static void the_chairs_own_traffic_is_never_over_the_budget() {
+  // The most a wheel received on the chair before the stress run: 95 frames a
+  // second, MIB included. Ten minutes of it, then twice that.
+  netwatch::RxBudget b;
+  uint32_t t = 5000;
+  CHECK(offer(b, t, 95, 10 * 60 * 1000) == 95 * 600);
+  CHECK(offer(b, t, 190, 10 * 60 * 1000) == 190 * 600);
+}
+
+static void a_flood_gets_the_burst_and_then_the_rate() {
+  // T4b: 1000 junk datagrams a second for 60 s.
+  netwatch::RxBudget b;
+  uint32_t t = 5000;
+  const uint32_t first = offer(b, t, 1000, 1000);
+  CHECK(first >= 250 + 250 - 2 && first <= 250 + 250 + 2); // the burst and one second's rate
+  const uint32_t rest = offer(b, t, 1000, 59000);
+  CHECK(rest >= 250 * 59 - 2 && rest <= 250 * 59 + 2);
+  // 5000 a second, the suite's last stage: the same 250.
+  const uint32_t more = offer(b, t, 5000, 10000);
+  CHECK(more >= 2500 - 2 && more <= 2500 + 2);
+}
+
+static void quiet_refills_the_burst_and_no_more() {
+  netwatch::RxBudget b;
+  uint32_t t = 5000;
+  offer(b, t, 5000, 2000);
+  while (b.take(t)) // empty it
+    ;
+  t += 400; // 400 ms at 250 a second: 100 frames of credit
+  uint32_t n = 0;
+  while (b.take(t))
+    n++;
+  CHECK(n == 100);
+  t += 24 * 3600 * 1000u; // a day: the burst, not a day's worth
+  n = 0;
+  while (b.take(t))
+    n++;
+  CHECK(n == 250);
+}
+
+static void the_budget_survives_the_clock_wrapping() {
+  netwatch::RxBudget b;
+  uint32_t t = 0xFFFFFFFFu - 1500; // wraps 1.5 s into the flood
+  const uint32_t n = offer(b, t, 1000, 4000);
+  CHECK(n >= 250 + 1000 - 2 && n <= 250 + 1000 + 2);
+  CHECK(t < 5000);
+}
+
+static void a_budget_of_ones_own() {
+  netwatch::RxBudget b(netwatch::RxBudget::Policy{.per_s = 10, .burst = 3});
+  uint32_t t = 100;
+  const uint32_t n = offer(b, t, 1000, 1000);
+  CHECK(n == 3 + 9 || n == 3 + 10); // the burst and a second's rate, to the frame
+}
+
 int main() {
+  the_chairs_own_traffic_is_never_over_the_budget();
+  a_flood_gets_the_burst_and_then_the_rate();
+  quiet_refills_the_burst_and_no_more();
+  the_budget_survives_the_clock_wrapping();
+  a_budget_of_ones_own();
   healthy_does_nothing();
   silence_probes_then_restarts_then_reboots();
   restart_that_works_ends_the_episode();

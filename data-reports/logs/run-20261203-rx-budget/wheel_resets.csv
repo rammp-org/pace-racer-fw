@@ -1,0 +1,10 @@
+est,t_s,wheel,fw_booted,reset_reason,uptime_before_s
+2026-12-03T03:03:11.6,-65.4,drive_left,0.4.20,SW,1718
+2026-12-03T03:06:02.7,105.7,drive_right,0.4.15,TASK_WDT,1902
+2026-12-03T03:07:34.7,197.6,drive_right,0.4.15,TASK_WDT,88
+2026-12-03T03:08:13.8,236.7,drive_right,0.4.15,TASK_WDT,25
+2026-12-03T03:09:46.7,329.7,drive_right,0.4.15,TASK_WDT,87
+2026-12-03T03:10:58.7,401.6,drive_right,0.4.15,PANIC,63
+2026-12-03T03:12:59.7,522.7,drive_right,0.4.15,PANIC,111
+2026-12-03T03:14:59.7,642.6,drive_right,0.4.15,PANIC,110
+2026-12-03T03:15:48.7,691.6,drive_right,0.4.20,SW,40

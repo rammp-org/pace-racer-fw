@@ -60,8 +60,12 @@
 
 #include "driver/gpio.h"
 #include "hal/mcpwm_ll.h"
+#include "esp_app_desc.h"
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
+#include "esp_mac.h"
 #include "esp_rom_sys.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -80,6 +84,7 @@
 #include "atos_link.hpp"
 #include "axis_config.hpp"
 #include "drive_supervisor.hpp"
+#include "health.hpp"
 #include "motor_params.hpp"
 #include "rest_hold.hpp"
 
@@ -286,6 +291,10 @@ struct FocState {
   std::atomic<uint32_t> task_runs{0};     // FOC-task wakeups
   std::atomic<uint32_t> notifications{0}; // sum of ulTaskNotifyTake() returns
   std::atomic<uint32_t> compute_cyc_max{0};
+  // Longest time between two consecutive FOC-task runs, CPU cycles. Not
+  // measured in this build (always 0): the measurement was two lines in the
+  // FOC task, and fw 0.4.19 leaves that task as fw 0.4.15 has it.
+  std::atomic<uint32_t> period_cyc_max{0};
 
   void publish(const FocSnapshot &s) {
     uint32_t w[kSnapWords] = {};
@@ -474,7 +483,9 @@ std::atomic<int> g_cap_want{0}; // 0 = idle
 std::atomic<int> g_cap_every{20};
 std::atomic<int> g_cap_mode{0};
 
-std::atomic<bool> g_stream_quiet{false}; // 'sq 1': suppress the CSV stream
+// 'sq 1': suppress the CSV stream. app_main starts it quiet on the chair's
+// wheels (motor::kQuietConsole, R7).
+std::atomic<bool> g_stream_quiet{false};
 std::atomic<bool> g_ota_saved_quiet{false}; // g_stream_quiet before an OTA began
 std::atomic<float> g_sine_amp{0.0f};     // sine sweep amplitude, mech rpm
 std::atomic<float> g_sine_period{8.0f};  // sine period, s
@@ -1275,6 +1286,210 @@ std::array<DrvCheck, 12> g_drv_checks{};
 size_t g_drv_check_n = 0;
 TaskHandle_t g_main_task = nullptr; // app_main / console task, for its stack margin
 
+// ---- Health reports (PACE?health / PACE?net / PACE?stacks, health.hpp) -------
+//
+// Read-only, built on the discovery responder's task (eth_link, priority 4)
+// when a host asks. Everything here reads atomics or takes a mutex its owner
+// holds for microseconds; the two things that are not free are kept off the
+// poll path:
+//  - a task-name lookup holds the kernel lock with interrupts masked, so the
+//    stack marks are read only while the bridge is Hi-Z (g_coasting) and at
+//    most every kStackReadEveryUs; stacks.age_s tells. No task handle is kept
+//    between two readings (see kStackTasks). The RTPS tasks, which come and
+//    go, are sampled by the link task that owns them;
+//  - heap_caps_get_largest_free_block() walks the whole heap inside the heap
+//    lock, interrupts masked on the calling core. The sampler ISR's late
+//    margin is 5 us, so it is refreshed only while the bridge is Hi-Z
+//    (g_coasting) and at most every kHeapWalkEveryS; heap.largest_age_s tells.
+
+// Resets since power-on. RTC memory survives a software reset, a panic and a
+// watchdog; after a power cycle its content is arbitrary, the check fails and
+// the count starts again.
+struct BootCount {
+  uint32_t magic;
+  uint32_t boots; ///< this boot included
+  uint32_t sw;    ///< esp_restart(): OTA, console/ethernet reset, network watchdog
+  uint32_t panic; ///< exception, abort
+  uint32_t wdt;   ///< task, interrupt or other watchdog
+  uint32_t brownout;
+  uint32_t check;
+  static constexpr uint32_t kMagic = 0x424F4F54; // "BOOT"
+  uint32_t sum() const {
+    return (magic ^ boots ^ (sw << 8) ^ (panic << 16) ^ (wdt << 24) ^ brownout) * 16777619u;
+  }
+};
+RTC_NOINIT_ATTR BootCount s_boot_count;
+
+void note_boot() {
+  BootCount &b = s_boot_count;
+  const auto reason = esp_reset_reason();
+  if (reason == ESP_RST_POWERON || b.magic != BootCount::kMagic || b.check != b.sum())
+    b = {};
+  b.magic = BootCount::kMagic;
+  b.boots++;
+  switch (reason) {
+  case ESP_RST_SW:
+    b.sw++;
+    break;
+  case ESP_RST_PANIC:
+    b.panic++;
+    break;
+  case ESP_RST_INT_WDT:
+  case ESP_RST_TASK_WDT:
+  case ESP_RST_WDT:
+    b.wdt++;
+    break;
+  case ESP_RST_BROWNOUT:
+    b.brownout++;
+    break;
+  default:
+    break;
+  }
+  b.check = b.sum();
+}
+
+// Tasks that live from boot to reset, by the name each is created with.
+// FreeRTOS keeps 15 characters, hence "pace racer inte" (rrupts).
+//
+// Only the numbers are kept, never a TaskHandle_t. Up to fw 0.4.20 the handles
+// were looked up once at the end of boot and kept. On the first boot after an
+// OTA the ethernet link's self-confirm thread was a second task named
+// "eth_link" (demo::detach_named_thread says why); the lookup returned that
+// one, the thread ended seconds later, and the next PACE?stacks read a stack
+// pointer out of its freed TCB: 0 B "unused" on drive_right, a LoadProhibited
+// panic on drive_left (2026-12-03 08:07, uxTaskGetStackHighWaterMark from
+// health_report). A handle is now looked up by name and used in the same
+// pass, about 20 short kernel critical sections (as the 'atos' command does
+// six at a time), and only while the bridge is Hi-Z.
+constexpr const char *kStackTasks[] = {
+    "main",     "foc",       "supervisor", "stream",          "AtosLink", "netwd",
+    "eth_link", "eth_rx",    "usb_rx",     "con_tx",          "tcpip",    "w5500_tsk",
+    "sys_evt",  "esp_timer", "TinyUSB",    "pace racer inte", "ipc0",     "ipc1",
+    "IDLE0",    "IDLE1",
+};
+static_assert(std::size(kStackTasks) + atoslink::kRtpsTaskCount <= health::kMaxStacks,
+              "PACE?stacks holds health::kMaxStacks tasks");
+// Responder task only (health_report is the discovery responder's).
+struct StackMark {
+  int32_t unused{-1};
+};
+StackMark g_stack_marks[std::size(kStackTasks)];
+int64_t g_stacks_read_us = 0; // 0 = not read yet
+constexpr int64_t kStackReadEveryUs = 5 * 1000 * 1000;
+
+constexpr uint32_t kHeapWalkEveryS = 10;
+std::atomic<uint32_t> g_heap_largest{0};
+std::atomic<uint32_t> g_heap_largest_at_s{0};
+
+health::Identity health_identity() {
+  health::Identity id;
+  id.version = esp_app_get_description()->version;
+  id.axis = (int)g_axis.axis_id;
+  id.axis_name = axiscfg::axis_name(g_axis.axis_id);
+  esp_read_mac(id.mac, ESP_MAC_BASE);
+  id.uptime_s = (uint32_t)(esp_timer_get_time() / 1000000);
+  return id;
+}
+
+std::string health_report(std::string_view what) {
+  if (what == "health") {
+    health::Health h;
+    h.id = health_identity();
+    const uint32_t now_s = h.id.uptime_s;
+    h.heap_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    h.heap_min = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+    if (g_coasting.load(std::memory_order_relaxed) &&
+        (g_heap_largest_at_s.load() == 0 ||
+         now_s - g_heap_largest_at_s.load() >= kHeapWalkEveryS)) {
+      g_heap_largest.store(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+      g_heap_largest_at_s.store(now_s ? now_s : 1);
+    }
+    h.heap_largest = g_heap_largest.load();
+    h.heap_largest_age_s = g_heap_largest_at_s.load() ? now_s - g_heap_largest_at_s.load() : now_s;
+    h.reset_reason = demo::reset_reason_name();
+    h.boots = s_boot_count.boots;
+    h.resets_sw = s_boot_count.sw;
+    h.resets_panic = s_boot_count.panic;
+    h.resets_wdt = s_boot_count.wdt;
+    h.resets_brownout = s_boot_count.brownout;
+    if (g_sup) {
+      const auto st = g_sup->state();
+      h.state = (int)st.state;
+      h.mode = (int)st.mode;
+      h.fault = (int)st.fault_code;
+      h.cmd_age_ms = st.cmd_age_ms;
+      const auto cs = g_sup->cmd_stats();
+      h.tick_gap_max_ms = cs.tick_gap_max_ms;
+      h.cmd_received = cs.received;
+      h.cmd_streams = cs.streams;
+      h.gap_max_ms = cs.gap_max_ms;
+      h.gap_recent_ms = cs.gap_recent_ms;
+      h.gaps_half = cs.gaps_half;
+      h.gaps_watchdog = cs.gaps_watchdog;
+      h.age_max_armed_ms = cs.age_max_armed_ms;
+      h.seq_lost = cs.seq_lost;
+      h.seq_reorder = cs.seq_reorder;
+      h.watchdog_trips = cs.watchdog_trips;
+    }
+    h.watchdog_ms = motor::kWatchdogMs;
+    h.csv_quiet = g_stream_quiet.load(std::memory_order_relaxed);
+    h.uart_waits = demo::DemoLink::uart_waits();
+    h.uart_dropped = demo::DemoLink::uart_dropped();
+    if (g_eth_link) {
+      h.log_dropped = g_eth_link->log_dropped();
+      h.log_peak = g_eth_link->log_peak();
+    }
+    const auto tot = g_sampler.totals();
+    const auto ss = g_sampler.stats();
+    h.sampler_enabled = g_sampler.is_enabled();
+    h.samples = tot.samples;
+    h.late = tot.late;
+    h.isr_max_us = (uint32_t)ss.max_us;
+    h.foc_runs = g_foc.task_runs.load(std::memory_order_relaxed);
+    h.foc_notifications = g_foc.notifications.load(std::memory_order_relaxed);
+    h.foc_compute_max_us = g_foc.compute_cyc_max.load(std::memory_order_relaxed) / 240u;
+    h.foc_period_max_us = g_foc.period_cyc_max.load(std::memory_order_relaxed) / 240u;
+    return health::health_json(h);
+  }
+  if (what == "net") {
+    health::Net n;
+    n.id = health_identity();
+    if (g_link) {
+      g_link->fill(n);
+      if (const auto *mon = g_link->monitor())
+        mon->fill(n);
+    }
+    return health::net_json(n);
+  }
+  if (what == "stacks") {
+    // A mark only ever falls, so an old figure is as good as a new one. With
+    // the bridge driven nothing is looked up: the reply is the last reading
+    // and its age. The handle lives from the lookup to the scan below it
+    // (uxTaskGetStackHighWaterMark scans the unused bytes with nothing
+    // locked) and no longer.
+    const int64_t now = esp_timer_get_time();
+    if (g_coasting.load(std::memory_order_relaxed) &&
+        (g_stacks_read_us == 0 || now - g_stacks_read_us >= kStackReadEveryUs)) {
+      for (size_t i = 0; i < std::size(kStackTasks); i++) {
+        const TaskHandle_t t = xTaskGetHandle(kStackTasks[i]);
+        g_stack_marks[i].unused = t ? (int32_t)uxTaskGetStackHighWaterMark(t) : -1;
+      }
+      g_stacks_read_us = now ? now : 1;
+    }
+    health::StackList list;
+    for (size_t i = 0; i < std::size(kStackTasks); i++)
+      list.add(kStackTasks[i], g_stack_marks[i].unused);
+    if (g_link)
+      for (size_t i = 0; i < atoslink::kRtpsTaskCount; i++)
+        list.add(atoslink::kRtpsTasks[i],
+                 g_link->occupancy().stack_unused[i].load(std::memory_order_relaxed));
+    const int32_t age_s =
+        g_stacks_read_us ? (int32_t)((now - g_stacks_read_us) / 1000000) : (int32_t)-1;
+    return health::stacks_json(health_identity(), list.items, list.count, age_s);
+  }
+  return {};
+}
+
 void drv_check(const std::shared_ptr<espp::PaceRacerBoard::GateDriver> &gd, const char *where) {
   std::error_code ec;
   auto fs = gd->fault_status(ec);
@@ -1313,6 +1528,8 @@ extern "C" void app_main(void) {
   espp::Logger logger({.tag = "sensorless", .level = espp::Logger::Verbosity::INFO});
   logger.info("Bootup — stage 1: synchronized sampler + FOC task (Clarke only, no rotation)");
   g_main_task = xTaskGetCurrentTaskHandle();
+  note_boot();
+  g_stream_quiet.store(motor::kQuietConsole);
 
   using Bsp = espp::PaceRacerBoard;
   auto &bsp = Bsp::get();
@@ -1940,6 +2157,7 @@ extern "C" void app_main(void) {
                       g_link && g_link->monitor() ? "," : "",
                       g_link && g_link->monitor() ? g_link->monitor()->info_json() : std::string{});
                 },
+            .report_json = health_report,
             .ip_fn = []() { return g_link ? g_link->ip() : std::string{}; },
             .core_dump = &g_demo_link->core_dump(),
         },
@@ -1999,7 +2217,6 @@ extern "C" void app_main(void) {
                                  .task_config = {.name = "stream", .stack_size_bytes = 8 * 1024},
                                  .log_level = espp::Logger::Verbosity::WARN});
   stream_task.start();
-
   setvbuf(stdin, nullptr, _IONBF, 0);
   fmt::print(
       "#ready bus={:.1f}V pwm=20kHz. ATOS-DRIVE: MotorCommand in, MotorState out.\n"
@@ -2019,6 +2236,10 @@ extern "C" void app_main(void) {
       g_obs_lambda.load(), g_obs_flux_gain.load(), g_obs_pll_kp.load(), g_obs_pll_ki.load(),
       g_max_target.load(), g_sampler.trip_amps(), g_vlim.load(), g_iq_slew.load(),
       g_temp_limit.load());
+
+  // Boot is over and its log is out. From here on a sealed wheel does not make
+  // any task wait for a UART nobody reads (R7); 'uq 0' brings the wait back.
+  demo::DemoLink::uart_wait(!motor::kQuietConsole);
 
   // USB-Serial-JTAG stdin is non-blocking: getchar() returns EOF when idle.
   char line[128];
@@ -2540,6 +2761,12 @@ extern "C" void app_main(void) {
     } else if (sscanf(line, "sq %d", &x) == 1) {
       g_stream_quiet.store(x != 0);
       fmt::print("#stream {}\n", x ? "quiet" : "on");
+    } else if (sscanf(line, "uq %d", &x) == 1) {
+      // 'uq 1': no task waits for the UART (what does not fit its FIFO is
+      // dropped there); 'uq 0': every byte goes out, at the printer's expense.
+      demo::DemoLink::uart_wait(x == 0);
+      fmt::print("#uart {} (dropped {} B so far)\n", x ? "never waited for" : "waited for",
+                 demo::DemoLink::uart_dropped());
     } else if (strncmp(line, "capdump", 7) == 0) {
       const int n = g_cap_n.load();
       fmt::print("#capdump n={} every={} mode={}\n", n, g_cap_every.load(), g_cap_mode.load());

@@ -7,8 +7,14 @@ dependencies:
   # fresh build silently changed the RTPS engine. Older than 1.4.1 spins forever in
   # SPDPAgent::processProxyData() once the remote-participant table is full, which
   # hung both wheels on the flatbot (rammp-org/pace-racer-fw#22).
-  espp/rtps: '==1.4.3'
-  # Every espp component on one release (fw 0.4.10, 2026-11-16).
+  espp/rtps: '==1.5.0'
+  # 1.5.0 (2026-12-03) for the RTPS participant and what it runs on: socket,
+  # thread_pool and task. esp-cpp/espp#970 took the heap allocation out of
+  # every received datagram and reactor event; a failed one aborted the
+  # wheel under discovery stress (drive_left's core dump, 2026-12-02).
+  # Every other espp component stays on one release (fw 0.4.10, 2026-11-16):
+  # the 1.5.0 changes to them are tests, or parts the drive's feedback runs on
+  # (magnetic_encoder) that this change has no reason to touch.
   espp/adc: '==1.4.3'
   espp/base_component: '==1.4.3'
   espp/base_peripheral: '==1.4.3'
@@ -32,12 +38,12 @@ dependencies:
   espp/ota: '==1.4.3'
   espp/pid: '==1.4.3'
   espp/reflect_cpp: '==1.4.3'
-  espp/socket: '==1.4.3'
+  espp/socket: '==1.5.0'
   espp/spi: '==1.4.3'
   espp/stream_frame: '==1.4.3'
-  espp/task: '==1.4.3'
+  espp/task: '==1.5.0'
   espp/telemetry: '==1.4.3'
-  espp/thread_pool: '==1.4.3'
+  espp/thread_pool: '==1.5.0'
   espp/timer: '==1.4.3'
   espp/usb_device: '==1.4.3'
   espressif/esp-dsp: '==1.8.2'

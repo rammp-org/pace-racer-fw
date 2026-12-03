@@ -1,0 +1,17 @@
+test,run,t0_est,length_s,log_covers_s,console_sampler,wheel,fw,resets,reset_reasons,console_sessions,sessions_with_reply,sessions_ended_in_reset,heap_free_in_sessions_min_B,heap_free_in_sessions_max_B,heap_min_since_boot_first_B,heap_min_since_boot_last_B,ping_lost,ping_sent
+T5,before-run,2026-12-02T23:33:04.6,300,300,on,drive_left,0.4.15,3,PANIC PANIC PANIC,3,0,3,,,,,13,299
+T5,before-run,2026-12-02T23:33:04.6,300,300,on,drive_right,0.4.15,2,PANIC PANIC,2,0,2,,,,,8,299
+T5,phase B,2026-12-03T00:26:42.8,300,300,off,drive_left,0.4.15,0,,0,0,0,,,,,0,300
+T5,phase B,2026-12-03T00:26:42.8,300,300,off,drive_right,0.4.15,0,,0,0,0,,,,,1,300
+T5,phase C,2026-12-03T00:43:44.2,300,300,on,drive_left,0.4.15,2,PANIC PANIC,2,0,2,,,,,10,299
+T5,phase C,2026-12-03T00:43:44.2,300,300,on,drive_right,0.4.15,3,PANIC PANIC PANIC,3,0,3,,,,,12,299
+T5,after-run,2026-12-03T02:23:33.3,300,300,on,drive_left,0.4.19,0,,3,3,0,39356,40868,30208,30208,0,300
+T5,after-run,2026-12-03T02:23:33.3,300,300,on,drive_right,0.4.15,2,PANIC PANIC,2,0,2,,,,,9,300
+T1b,before-run,2026-12-02T23:44:21.3,600,600,on,drive_left,0.4.15,1,PANIC,5,5,1,31212,52176,14912,46408,4,600
+T1b,before-run,2026-12-02T23:44:21.3,600,600,on,drive_right,0.4.15,0,,5,5,0,47012,51688,44420,44420,0,600
+T1b,phase B,2026-12-03T00:31:43.6,600,600,off,drive_left,0.4.15,0,,0,0,0,,,,,0,600
+T1b,phase B,2026-12-03T00:31:43.6,600,600,off,drive_right,0.4.15,0,,0,0,0,,,,,0,600
+T1b,phase C,2026-12-03T00:48:51.7,600,600,on,drive_left,0.4.15,0,,5,5,0,51968,52196,44124,44124,0,600
+T1b,phase C,2026-12-03T00:48:51.7,600,600,on,drive_right,0.4.15,1,PANIC,5,4,1,51936,51992,46756,34404,4,600
+T1b,after-run,2026-12-03T02:42:31.8,600,600,on,drive_left,0.4.19,0,,5,5,0,40328,40836,35656,35656,0,600
+T1b,after-run,2026-12-03T02:42:31.8,600,600,on,drive_right,0.4.15,0,,5,5,0,51132,51684,45788,44664,0,600

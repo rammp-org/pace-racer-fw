@@ -9,7 +9,10 @@
 # processes run. ROS 2 tools can't reach a wheel directly; they go through the MIB.
 #
 # The source is rewritten at configure time, so managed_components stays untouched, and the
-# build stops if a new espp/rtps changes this code.
+# build stops if a new espp/rtps changes this code. The anchor is espp/rtps 1.5.0's (the same
+# file as 1.4.9's): 1.4.4 gave processProxyData() the announcement's sequence number (restart
+# detection, espp#909). The filter still sits ahead of everything that function does with a
+# peer, the new noteRemoteParticipantAnnouncement() included.
 idf_component_get_property(rtps_lib espp__rtps COMPONENT_LIB)
 idf_component_get_property(rtps_dir espp__rtps COMPONENT_DIR)
 set(spdp_src "${rtps_dir}/src/discovery/SPDPAgent.cpp")
@@ -17,7 +20,7 @@ set(spdp_out "${CMAKE_BINARY_DIR}/espp_rtps/SPDPAgent.cpp")
 
 file(READ "${spdp_src}" spdp_text)
 set(own_packet "    return; // Our own packet\n  }\n")
-string(FIND "${spdp_text}" "void SPDPAgent::processProxyData() {\n  if (m_proxyDataBuffer.m_guid.prefix.id == mp_participant->m_guidPrefix.id) {\n${own_packet}" at)
+string(FIND "${spdp_text}" "void SPDPAgent::processProxyData(const SequenceNumber_t &announcementSn) {\n  if (m_proxyDataBuffer.m_guid.prefix.id == mp_participant->m_guidPrefix.id) {\n${own_packet}" at)
 if(at EQUAL -1)
   message(FATAL_ERROR "espp/rtps: SPDPAgent::processProxyData() has changed; "
                       "review cmake/espp_rtps_espp_peers_only.cmake")

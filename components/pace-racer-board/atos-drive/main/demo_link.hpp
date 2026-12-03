@@ -47,12 +47,14 @@
 #include <vector>
 
 #include "esp_app_desc.h"
+#include "esp_pthread.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_vfs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
+#include "hal/uart_ll.h"
 #include "sdkconfig.h"
 
 #include "coredump.hpp"
@@ -140,6 +142,32 @@ private:
   std::function<void()> after_abort_;
 };
 
+/// A detached std::thread with a FreeRTOS task name of its own.
+///
+/// ESP-IDF's pthread layer keeps the calling thread's last esp_pthread_set_cfg()
+/// and gives it to every thread that caller creates afterwards, name included.
+/// espp::Task::start() sets it, so a bare std::thread made after a Task was
+/// started is a second task with that Task's name: the ethernet link's
+/// self-confirm thread was a second "eth_link". PACE?stacks looked tasks up by
+/// name, got that one, and read its stack mark after it had ended (the
+/// drive_left panic of 2026-12-03 08:07). Stack size, priority and core stay
+/// what the thread would have had; only the name differs, and the caller's
+/// configuration is put back.
+template <typename F> inline void detach_named_thread(const char *name, F &&fn) {
+  esp_pthread_cfg_t was{};
+  const bool had_cfg = esp_pthread_get_cfg(&was) == ESP_OK;
+  esp_pthread_cfg_t cfg = had_cfg ? was : esp_pthread_get_default_config();
+  cfg.thread_name = name;
+  esp_pthread_set_cfg(&cfg);
+  std::thread(std::forward<F>(fn)).detach();
+  if (had_cfg) {
+    esp_pthread_set_cfg(&was);
+  } else {
+    const auto def = esp_pthread_get_default_config();
+    esp_pthread_set_cfg(&def);
+  }
+}
+
 class DemoLink {
 public:
   struct Config {
@@ -189,6 +217,15 @@ public:
   }
 
   ~DemoLink() { s_instance = nullptr; }
+
+  /// Whether a print waits for the UART (true, the default: every byte gets
+  /// out, at 87 us each at 115200 baud) or puts what fits into the UART's
+  /// FIFO and drops the rest (false). The USB and ethernet sinks are not
+  /// affected. See motor::kQuietConsole.
+  static void uart_wait(bool wait) { s_uart_wait.store(wait, std::memory_order_relaxed); }
+  static bool uart_waits() { return s_uart_wait.load(std::memory_order_relaxed); }
+  /// Bytes not sent to the UART because its FIFO was full.
+  static uint32_t uart_dropped() { return s_uart_dropped.load(std::memory_order_relaxed); }
 
   DemoLink(const DemoLink &) = delete;
   DemoLink &operator=(const DemoLink &) = delete;
@@ -356,7 +393,7 @@ private:
 
   // ---- rollback -------------------------------------------------------------
   void start_self_verify_timer() {
-    std::thread([this] {
+    detach_named_thread("usb_verify", [this] {
       std::this_thread::sleep_for(std::chrono::seconds(cfg_.self_verify_after_s));
       if (!ota_.is_pending_verify())
         return; // a host already decided
@@ -365,7 +402,7 @@ private:
         logger_.info("image self-confirmed after {} s of healthy running", cfg_.self_verify_after_s);
       else
         logger_.error("self-confirm failed: {}", ec.message());
-    }).detach();
+    });
   }
 
   // ---- stdout tee -----------------------------------------------------------
@@ -373,6 +410,8 @@ private:
   static constexpr size_t kRxCap = 2048;
   static inline DemoLink *s_instance{nullptr};
   static inline int s_uart_fd{-1};
+  static inline std::atomic<bool> s_uart_wait{true};
+  static inline std::atomic<uint32_t> s_uart_dropped{0};
   // stdout bytes on their way to the USB sinks. The USB writes run on a drain
   // task pinned to TinyUSB's own core, never on the printing task: a TinyUSB
   // write copies into its FIFO inside a spinlock critical section
@@ -396,8 +435,12 @@ private:
     // A logging call made *by* the USB stack from inside a write would recurse
     // back into it; break the loop per task.
     bool &in_write = s_in_write;
-    if (s_uart_fd >= 0)
-      ::write(s_uart_fd, data, size);
+    if (s_uart_fd >= 0) {
+      if (s_uart_wait.load(std::memory_order_relaxed))
+        ::write(s_uart_fd, data, size);
+      else
+        uart_write_what_fits(static_cast<const uint8_t *>(data), size);
+    }
     if (in_write)
       return static_cast<ssize_t>(size);
     in_write = true;
@@ -418,6 +461,38 @@ private:
     }
     in_write = false;
     return static_cast<ssize_t>(size);
+  }
+
+  /// The UART leg without the wait: as much as its transmit FIFO has room for
+  /// right now, the rest counted and dropped. Straight to the FIFO, not through
+  /// the UART VFS, whose write holds a lock for as long as the bytes take to
+  /// leave. LF goes out as CR LF, as the VFS does. Two bytes stay free: a
+  /// waiting writer on another task tests for two and then writes one. Two
+  /// tasks here at once can still overfill it, and the UART then drops bytes
+  /// of a log nobody is promised.
+  static void uart_write_what_fits(const uint8_t *data, size_t size) {
+#if defined(CONFIG_ESP_CONSOLE_UART_NUM) && CONFIG_ESP_CONSOLE_UART_NUM >= 0
+    uart_dev_t *hw = UART_LL_GET_HW(CONFIG_ESP_CONSOLE_UART_NUM);
+    const uint32_t room = uart_ll_get_txfifo_len(hw);
+    size_t fits = room > 2 ? room - 2 : 0;
+    size_t i = 0;
+    for (; i < size; i++) {
+      const size_t need = data[i] == '\n' ? 2 : 1;
+      if (fits < need)
+        break;
+      if (data[i] == '\n') {
+        const uint8_t cr = '\r';
+        uart_ll_write_txfifo(hw, &cr, 1);
+      }
+      uart_ll_write_txfifo(hw, &data[i], 1);
+      fits -= need;
+    }
+    if (i < size)
+      s_uart_dropped.fetch_add((uint32_t)(size - i), std::memory_order_relaxed);
+#else
+    (void)data;
+    (void)size;
+#endif
   }
 
   void usb_sinks(std::span<const uint8_t> bytes) {
@@ -487,7 +562,17 @@ private:
       esp_vfs_unregister(kVfsPath);
       return;
     }
-    setvbuf(stdout, nullptr, _IONBF, 0);
+    // Line-buffered, into a buffer that is ours: a printf or ESP_LOGx line
+    // then reaches vfs_write (the UART, the USB stream buffer, the ethernet
+    // ring) as one write. Unbuffered, the C library wrote it one character at
+    // a time, and each character took every sink's lock; on 2026-12-02 each
+    // was also its own heap frame and TCP segment on the ethernet console
+    // (wheel-coredumps.md, section 13). Nothing here prints a prompt or an
+    // echo without a newline. A line longer than the buffer leaves in pieces.
+    // If the library refuses, go back to unbuffered.
+    static char s_stdout_buf[256];
+    if (setvbuf(stdout, s_stdout_buf, _IOLBF, sizeof(s_stdout_buf)) != 0)
+      setvbuf(stdout, nullptr, _IONBF, 0);
   }
 
   Config cfg_;

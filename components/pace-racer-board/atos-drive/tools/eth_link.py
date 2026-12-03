@@ -6,15 +6,17 @@ main/eth_link.hpp).
 
     tools/eth_link.py list                         # every board that answers "PACE?" on the LAN
     tools/eth_link.py <board> info                 # JSON: axis, fw, partition, pending_verify, ...
+    tools/eth_link.py <board> health               # JSON: heap, stacks, loop timing, command gaps, network, RTPS
     tools/eth_link.py <board> flash [app.bin]      # OTA, wait for it to come back, confirm it
     tools/eth_link.py <board> status|mark-valid|rollback
     tools/eth_link.py <board> reset
     tools/eth_link.py <board> cmd "axis"           # one console line, print what it said
     tools/eth_link.py <board> console              # interactive console (Ctrl-D to leave)
 
-<board> is an IP address, an axis name (drive_left), an axis number (2), or
-'auto' (exactly one board must answer). Names and 'auto' go through the UDP
-discovery on :5556, which is a broadcast question and a unicast answer, so it
+<board> is an IP address, an axis name (drive_left), an axis number (2), a MAC
+address (the "mac" that info prints, or the ethernet MAC the DHCP server sees,
+which is that plus 3), or 'auto' (exactly one board must answer). Names, MACs
+and 'auto' go through the UDP discovery on :5556, which is a broadcast question and a unicast answer, so it
 works through the bench switch that eats board-originated multicast.
 
 Also importable: provision.py uses discover(), EthConsole, flash(), reset().
@@ -193,11 +195,31 @@ def discover(timeout=1.5, ifaces=None):
     return sorted(boards.values(), key=lambda b: b.get("axis", 99))
 
 
+def _mac_int(text):
+    """'10:bd:a3:66:19:b4' (or with '-') -> int, None when it is not a MAC."""
+    if not re.match(r"^[0-9a-fA-F]{2}([:-][0-9a-fA-F]{2}){5}$", text or ""):
+        return None
+    return int(re.sub(r"[:-]", "", text), 16)
+
+
+def _mac_matches(board, mac):
+    """The board's base MAC ("mac" in its reply) or its ethernet MAC (base + 3)."""
+    base = _mac_int(board.get("mac"))
+    return base is not None and mac in (base, base + 3)
+
+
 def resolve(target, timeout=1.5):
-    """IP, axis name, axis number or 'auto' -> (ip, info-or-None)."""
+    """IP, axis name, axis number, MAC or 'auto' -> (ip, info-or-None)."""
     if re.match(r"^\d+\.\d+\.\d+\.\d+$", target):
         return target, None
     boards = discover(timeout)
+    mac = _mac_int(target)
+    if mac is not None:
+        hits = [b for b in boards if _mac_matches(b, mac)]
+        if len(hits) != 1:
+            raise LinkError(f"{len(hits)} boards have MAC {target} (found: "
+                            + ", ".join(f"{b['ip']} {b.get('mac')}" for b in boards) + ")")
+        return hits[0]["ip"], hits[0]
     if target == "auto":
         if len(boards) != 1:
             raise LinkError(f"'auto' needs exactly one board on the LAN, found {len(boards)}: "
@@ -321,6 +343,35 @@ def info(host):
     return json.loads(f.payload.decode())
 
 
+def health(host, timeout=1.0):
+    """The read-only health reports on the discovery port: {"health": ..., "net":
+    ..., "stacks": ...}. One unicast UDP question each; nothing on the service
+    port, so it does not disturb a console or OTA client. Firmware older than
+    the reports answers every question with the plain discovery reply, which
+    has no "reply" key: those come back under "info"."""
+    out = {}
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        _bind_for(s, host)
+        s.settimeout(timeout)
+        for what in ("health", "net", "stacks"):
+            for _ in range(3):
+                try:
+                    s.sendto(b"PACE?" + what.encode(), (host, DISCOVERY_PORT))
+                    data, (ip, _) = s.recvfrom(2048)
+                    if ip != host:
+                        continue
+                    reply = json.loads(data.decode())
+                except (OSError, ValueError):
+                    continue
+                kind = reply.pop("reply", "info")
+                out[kind] = reply
+                if kind in (what, "info", "error"):
+                    break
+    if not out:
+        raise LinkError(f"{host}: no answer on udp :{DISCOVERY_PORT}")
+    return out
+
+
 def reset(host):
     with TcpTransport(host) as t:
         t.write(sf.build_frame(SYSTEM_MODULE, SYS_RESET))
@@ -329,22 +380,37 @@ def reset(host):
         raise LinkError("reset not acknowledged")
 
 
-def wait_for_board(host, timeout=90.0, say=print):
-    """After a reset the W5500 re-leases; poll until the service port answers INFO."""
-    t0 = time.time()
+def wait_for_board(host, timeout=90.0, say=print, mac=None):
+    """After a reset the W5500 re-leases; poll until the service port answers
+    INFO. The lease can come back with another address: given the board's
+    "mac", look for it by discovery too. Returns (info, ip)."""
+    t0, tries = time.time(), 0
     while time.time() - t0 < timeout:
         try:
-            return info(host)
+            return info(host), host
         except (LinkError, OSError, ValueError):
             time.sleep(1.0)
+        tries += 1
+        want = _mac_int(mac)
+        if want is None or tries % 5:
+            continue
+        for b in discover(1.0):
+            if _mac_matches(b, want) and b["ip"] != host:
+                say(f"board {mac} came back on {b['ip']} (was {host})")
+                host = b["ip"]
     raise LinkError(f"{host}: no answer on :{SERVICE_PORT} after {timeout:.0f} s")
 
 
 def flash(host, binary, say=print, confirm=True):
-    """OTA the image, wait for the board to come back on the same IP, confirm it."""
+    """OTA the image, wait for the board to come back (on the same IP, or found
+    again by its MAC), confirm it."""
     image = open(binary, "rb").read()
     if not image:
         raise LinkError("image is empty")
+    try:
+        mac = info(host).get("mac")
+    except (LinkError, OSError, ValueError):
+        mac = None
     with TcpTransport(host) as t:
         client = OtaClient(t)
         try:
@@ -366,7 +432,7 @@ def flash(host, binary, say=print, confirm=True):
     if not confirm:
         return None
     time.sleep(3.0)
-    inf = wait_for_board(host, say=say)
+    inf, host = wait_for_board(host, say=say, mac=mac)
     say(f"back: {inf.get('version')} on {inf.get('partition')}, pending_verify={inf.get('pending_verify')}")
     with TcpTransport(host) as t:
         client = OtaClient(t)
@@ -403,7 +469,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("target", help="'list', or a board: IP, axis name, axis number, 'auto'")
     ap.add_argument("action", nargs="?", default="info",
-                    choices=["info", "flash", "status", "mark-valid", "rollback", "reset", "cmd", "console"])
+                    choices=["info", "health", "flash", "status", "mark-valid", "rollback", "reset", "cmd",
+                             "console"])
     ap.add_argument("arg", nargs="?", help="binary for flash (default build-hub20), line for cmd")
     ap.add_argument("--no-confirm", action="store_true", help="flash: do not mark the new image valid")
     ap.add_argument("--wait", type=float, default=1.5, help="cmd: seconds to collect output")
@@ -424,6 +491,8 @@ def main(argv=None):
     host, _ = resolve(a.target)
     if a.action == "info":
         print(json.dumps(info(host), indent=2))
+    elif a.action == "health":
+        print(json.dumps(health(host), indent=2))
     elif a.action == "flash":
         flash(host, a.arg or DEFAULT_BIN, say=_say, confirm=not a.no_confirm)
     elif a.action == "status":
