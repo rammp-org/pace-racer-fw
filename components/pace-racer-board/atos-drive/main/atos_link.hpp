@@ -196,6 +196,8 @@ public:
   }
 
   bool up() const { return participant_ != nullptr; }
+  /// The participant is running (any thread: the atomic PACE?net reads).
+  bool rtps_up() const { return up_.load(std::memory_order_relaxed); }
 
   /// Take the participant down until resume(), freeing its heap (the Domain and
   /// the engine's tasks; ~65 KB on espp/rtps 1.4.3) for an OTA. The link task

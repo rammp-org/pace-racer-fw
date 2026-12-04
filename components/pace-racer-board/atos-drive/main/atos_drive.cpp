@@ -83,6 +83,7 @@
 
 #include "atos_link.hpp"
 #include "axis_config.hpp"
+#include "boot_record.hpp"
 #include "drive_supervisor.hpp"
 #include "health.hpp"
 #include "motor_params.hpp"
@@ -1391,6 +1392,121 @@ health::Identity health_identity() {
   return id;
 }
 
+// ---- Flight recorder (boot_record.hpp) ----------------------------------------
+//
+// One record per boot in NVS (namespace "bootrec", keys ra..rp), read back with
+// PACE?boots. Who touches flash, and when:
+//  - app_main (main task, priority 1) writes this boot's first record and the
+//    stages before each step that can hang or return. All of them run before
+//    the supervisor exists or with it DISARMED and the bridge at 0 A, as the
+//    axis config read at boot always has.
+//  - the stream task (priority 0, rec_poll once a second) writes the later
+//    stages and the checkpoints, and only when rec_may_write(): supervisor
+//    DISARMED and no console command driving. Never the supervisor, the FOC
+//    task, the sampler ISR, the RTPS tasks or netwd. A write stops the cache
+//    on both cores for its duration (milliseconds; tens with an NVS page
+//    erase), which is why it waits for DISARMED: no command watchdog runs
+//    there and the bridge carries no load.
+//  - the discovery responder (eth_link, priority 4) reads one record at a
+//    time for PACE?boots, only while rec_may_read() (also when Hi-Z in
+//    ARMED+COAST: a read stops the cache for microseconds), and gives up at
+//    once if the stream task is writing (a try-lock, never a wait).
+// While armed, the checkpoint lives in RTC memory (s_rec_rtc, refreshed every
+// second); the next boot copies it into flash unless the reset was a
+// power-on, which wipes RTC.
+class NvsBootStore : public bootrec::Store {
+public:
+  bool open() { return nvs_open("bootrec", NVS_READWRITE, &h_) == ESP_OK; }
+  bool read(uint8_t slot, bootrec::Record &out) override {
+    const char key[3] = {'r', (char)('a' + slot), 0};
+    size_t n = sizeof(out);
+    return nvs_get_blob(h_, key, &out, &n) == ESP_OK && n == sizeof(out);
+  }
+  bool write(uint8_t slot, const bootrec::Record &r) override {
+    const char key[3] = {'r', (char)('a' + slot), 0};
+    return nvs_set_blob(h_, key, &r, sizeof(r)) == ESP_OK && nvs_commit(h_) == ESP_OK;
+  }
+
+private:
+  nvs_handle_t h_{0};
+};
+static_assert(bootrec::kSlots <= 26, "one letter per slot key");
+NvsBootStore g_rec_store;
+bootrec::Recorder g_rec;
+RTC_NOINIT_ATTR bootrec::Record s_rec_rtc;
+
+uint32_t now_ms() { return (uint32_t)(esp_timer_get_time() / 1000); }
+
+/// Flash writes allowed: nothing commanded yet (boot), or the supervisor
+/// DISARMED with no console drive (as atoslink's drive_fn decides it).
+bool rec_may_write() {
+  if (!g_sup)
+    return true;
+  const auto st = g_sup->state();
+  const bool console_drive = st.mode == rammp::ControlMode::COAST && g_mode.load() != HOLD;
+  return st.state == rammp::BoardState::DISARMED && !console_drive;
+}
+/// Flash reads: as writes, or whenever the bridge is Hi-Z.
+bool rec_may_read() { return g_coasting.load(std::memory_order_relaxed) || rec_may_write(); }
+
+void rec_begin(espp::Logger &logger) {
+  const auto reason = esp_reset_reason();
+  const bool rtc_ok = reason != ESP_RST_POWERON && s_rec_rtc.valid();
+  const esp_err_t merr = axiscfg::mount();
+  if (merr != ESP_OK || !g_rec_store.open()) {
+    logger.error("bootrec: NVS unavailable ({}); flight recorder off", esp_err_to_name(merr));
+    return;
+  }
+  if (!g_rec.begin(&g_rec_store, (uint8_t)reason, motor::kFwVersion, rtc_ok ? &s_rec_rtc : nullptr,
+                   now_ms())) {
+    logger.error("bootrec: first write failed; flight recorder off");
+    return;
+  }
+  s_rec_rtc = g_rec.mirror();
+  const auto &sm = g_rec.summary();
+  logger.info("bootrec: boot #{} | {} earlier records ({} bad) | {} since power-on | {} "
+              "incomplete, last at {}",
+              g_rec.seq(), sm.valid, sm.bad, sm.since_power_on, sm.incomplete,
+              bootrec::stage_name(sm.last_incomplete_stage));
+}
+void rec_stage(bootrec::Stage s, bool write) {
+  g_rec.stage(s, write && rec_may_write(), now_ms());
+  s_rec_rtc = g_rec.mirror();
+}
+void rec_failed() {
+  g_rec.failed(now_ms());
+  s_rec_rtc = g_rec.mirror();
+}
+/// Stream task, once a second.
+void rec_poll() {
+  if (!g_rec.on())
+    return;
+  const uint32_t t = now_ms();
+  if (g_link) {
+    if (g_rec.stage() < bootrec::LEASE && !g_link->ip().empty())
+      g_rec.stage(bootrec::LEASE, false, t);
+    if (g_rec.stage() < bootrec::RTPS && g_link->rtps_up())
+      g_rec.stage(bootrec::RTPS, false, t);
+  }
+  bootrec::Live in;
+  in.now_ms = t;
+  in.uptime_s = t / 1000;
+  in.heap_min = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+  if (g_sup) {
+    const auto st = g_sup->state();
+    const auto cs = g_sup->cmd_stats();
+    if (g_rec.stage() < bootrec::FIRST_CMD && cs.received > 0)
+      g_rec.stage(bootrec::FIRST_CMD, false, t);
+    in.state = (uint8_t)st.state;
+    in.fault = (uint8_t)st.fault_code;
+    in.soft = cs.soft_timeouts;
+  }
+  if (g_link && g_link->monitor())
+    in.net = g_link->monitor()->cause_code();
+  g_rec.poll(in, rec_may_write());
+  s_rec_rtc = g_rec.mirror();
+}
+
 std::string health_report(std::string_view what) {
   if (what == "health") {
     health::Health h;
@@ -1437,6 +1553,14 @@ std::string health_report(std::string_view what) {
       h.soft_now = g_sup->soft_timeout();
     }
     h.watchdog_ms = motor::kWatchdogMs;
+    h.rec_on = g_rec.on();
+    h.rec_seq = g_rec.seq();
+    h.rec_since_power_on = g_rec.summary().since_power_on;
+    h.rec_incomplete = g_rec.summary().incomplete;
+    h.rec_last_incomplete_seq = g_rec.summary().last_incomplete_seq;
+    h.rec_last_incomplete = g_rec.summary().incomplete
+                                ? bootrec::stage_name(g_rec.summary().last_incomplete_stage)
+                                : "none";
     h.csv_quiet = g_stream_quiet.load(std::memory_order_relaxed);
     h.uart_waits = demo::DemoLink::uart_waits();
     h.uart_dropped = demo::DemoLink::uart_dropped();
@@ -1455,6 +1579,16 @@ std::string health_report(std::string_view what) {
     h.foc_compute_max_us = g_foc.compute_cyc_max.load(std::memory_order_relaxed) / 240u;
     h.foc_period_max_us = g_foc.period_cyc_max.load(std::memory_order_relaxed) / 240u;
     return health::health_json(h);
+  }
+  // "boots", "boots1" .. : one page of the flight recorder, newest first.
+  if (what.size() <= 6 && what.substr(0, 5) == "boots") {
+    unsigned page = 0;
+    if (what.size() == 6) {
+      if (what[5] < '0' || what[5] > '9')
+        return {};
+      page = (unsigned)(what[5] - '0');
+    }
+    return bootrec::boots_json(g_rec, health_identity(), page, rec_may_read());
   }
   if (what == "net") {
     health::Net n;
@@ -1534,6 +1668,8 @@ extern "C" void app_main(void) {
   logger.info("Bootup — stage 1: synchronized sampler + FOC task (Clarke only, no rotation)");
   g_main_task = xTaskGetCurrentTaskHandle();
   note_boot();
+  // Flight recorder first, before anything that can hang (boot_record.hpp).
+  rec_begin(logger);
   g_stream_quiet.store(motor::kQuietConsole);
 
   using Bsp = espp::PaceRacerBoard;
@@ -1543,6 +1679,7 @@ extern "C" void app_main(void) {
   // outputs); kill it — this app measures microsecond-scale analog events.
   bsp.stop_breathing();
 
+  rec_stage(bootrec::MOTOR, true);
   // LM75 board temperatures for the high-power runs: streamed at 2 Hz and
   // backing the 'tl' thermal guard. Missing sensors degrade to NaN columns.
   {
@@ -1566,6 +1703,7 @@ extern "C" void app_main(void) {
                       {.power_supply_voltage = kBusVoltage, .limit_voltage = kBusVoltage,
                        .intr_priority = 2})) {
     logger.error("BSP motor init failed");
+    rec_failed();
     return;
   }
   auto driver = bsp.motor_driver();
@@ -1576,6 +1714,7 @@ extern "C" void app_main(void) {
   // fault inherited from power-on from one our own config writes provoke.
   drv_check(bsp.gate_driver(), "virgin pre-cfg");
 
+  rec_stage(bootrec::DRV, true);
   // Hardware protection + known-good driver state. An ESP32 reboot does NOT
   // power-cycle the DRV8353, so this also clears whatever was latched before.
   {
@@ -1607,6 +1746,7 @@ extern "C" void app_main(void) {
     drv_check(gd, "after config");
   }
 
+  rec_stage(bootrec::ZERO_CAL, true);
   if (!g_sampler.init({.bsp = &bsp,
                        .driver = driver,
                        .phase_channels = kPhaseChannels,
@@ -1617,6 +1757,7 @@ extern "C" void app_main(void) {
                                      .fast_conversions = motor::kTripFastConversions},
                        .scope_pin = kScopePin},
                       logger)) {
+    rec_failed();
     return;
   }
 
@@ -1626,6 +1767,7 @@ extern "C" void app_main(void) {
   // samples would leave drive commands running open-loop.
   if (xTaskCreatePinnedToCore(foc_task_fn, "foc", 4096, nullptr, 20, &g_foc_task, 1) != pdPASS) {
     logger.error("Failed to create the FOC control task — not running");
+    rec_failed();
     return;
   }
   g_sampler.set_notify_task(g_foc_task);
@@ -1637,13 +1779,16 @@ extern "C" void app_main(void) {
 
   if (!g_sampler.zero_calibrate(logger)) {
     logger.error("Zero-current reading is noisy or railed — sensing broken, not running");
+    rec_failed();
     return;
   }
   drv_check(bsp.gate_driver(), "after zero cal");
   set_duties(kCenterDuty, kCenterDuty, kCenterDuty);
 
-  if (!g_sampler.set_edge(true /*TEP*/, logger))
+  if (!g_sampler.set_edge(true /*TEP*/, logger)) {
+    rec_failed();
     return;
+  }
   drv_check(bsp.gate_driver(), "after set_edge");
   set_duties(kCenterDuty, kCenterDuty, kCenterDuty);
   // Enabling the sampler starts the FOC task's control loop. With Id*=Iq*=0 the
@@ -1661,6 +1806,7 @@ extern "C" void app_main(void) {
   // Halls: POLLED in the FOC task, never interrupts — a floating/oscillating
   // hall line as an any-edge interrupt source wedged CPU0 on first wire-up
   // (2026-07-30) and killed the console before the banner. See hall_drive.hpp.
+  rec_stage(bootrec::HALLS, false);
   g_hall_poller.init(kHallA, kHallB, kHallC);
   g_hall_drive.init(kRpmToOmegaE);
   g_hall_ready.store(true); // publish AFTER init — the FOC task gates on this
@@ -1670,6 +1816,7 @@ extern "C" void app_main(void) {
   //
   // NVS first: the encoder offset and hall table come back so the board boots
   // driveable; the axis id decides whether the link joins any topic at all.
+  rec_stage(bootrec::CONFIG, false);
   axiscfg::load(g_axis, logger);
   if (g_axis.enc_calibrated()) {
     g_enc_ofs.store(g_axis.enc_ofs_rad);
@@ -1857,9 +2004,12 @@ extern "C" void app_main(void) {
       .hostname = std::string("pace-racer-") + axiscfg::axis_name(g_axis.axis_id),
       .publish_hz = motor::kStateHz,
   });
+  rec_stage(bootrec::ETHERNET, true);
   const bool eth_up = g_link->start(bsp, logger);
   if (!eth_up)
     logger.error("atos: link start failed; console only");
+  else
+    rec_stage(bootrec::LINK, false); // written by the stream task with the lease
 
   // 10 Hz CSV stream + periodic DRV fault poll, silent while disarmed. Raw
   // angle columns are gone on purpose: at spin speeds the electrical period
@@ -1893,6 +2043,12 @@ extern "C" void app_main(void) {
         fmt::print("#tune saved kp={:.4g} ki={:.4g} A/rpm pll={:.1f} Hz (ATOS persist)\n", kp, ki, hz);
       }
     }
+
+    // Flight recorder checkpoint (boot_record.hpp): RAM every second, flash
+    // only when due and DISARMED. This task is the recorder's only writer
+    // after boot.
+    if (tick % 20 == 0)
+      rec_poll();
 
     // Board temperatures every 5th tick (2 Hz — LM75 conversion is ~100 ms and
     // the I2C traffic, like the DRV fault poll, briefly delays the sampling ISR;

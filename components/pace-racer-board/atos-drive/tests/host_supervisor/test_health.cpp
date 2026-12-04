@@ -89,6 +89,9 @@ static void test_health() {
   h.soft_now = true;
   h.csv_quiet = true;
   h.uart_dropped = h.log_dropped = h.log_peak = big;
+  h.rec_on = true;
+  h.rec_seq = h.rec_since_power_on = h.rec_incomplete = h.rec_last_incomplete_seq = big;
+  h.rec_last_incomplete = "first_cmd_longer_than_any";
   const std::string s = health::health_json(h);
   std::printf("  health worst case %zu B\n", s.size());
   CHECK(well_formed(s));
@@ -99,6 +102,9 @@ static void test_health() {
         "\"seq_lost\":", "\"wd_trips\":", "\"console\":{",
         "\"uart_dropped\":", "\"log_dropped\":", "\"log_peak\":"})
     CHECK(has(s, key));
+  // The flight recorder's summary (boot_record.hpp), its stage name cut to 10.
+  CHECK(has(s, "\"rec\":{\"on\":1,"));
+  CHECK(has(s, "\"last_incomplete\":\"first_cmd_\""));
   // The soft command timeout's counters (D55), inside "cmd".
   for (const char *key :
        {"\"soft\":", "\"recovered\":", "\"hard\":", "\"soft_max_ms\":", "\"soft_now\":1}"})
@@ -108,6 +114,8 @@ static void test_health() {
   const std::string z = health::health_json(health::Health{});
   CHECK(well_formed(z));
   CHECK(has(z, "\"wd_trips\":0"));
+  CHECK(has(z, "\"rec\":{\"on\":0,\"seq\":0,\"since_power_on\":0,\"incomplete\":0,"
+               "\"last_incomplete\":\"none\",\"last_incomplete_seq\":0}"));
   CHECK(has(z, "\"soft\":0,\"recovered\":0,\"hard\":0,\"soft_max_ms\":0,\"soft_now\":0}"));
   CHECK(has(z, "\"console\":{\"csv_quiet\":0,\"uart_waits\":1,\"uart_dropped\":0,"
                "\"log_dropped\":0,\"log_peak\":0}}"));

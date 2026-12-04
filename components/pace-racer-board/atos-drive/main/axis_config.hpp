@@ -99,8 +99,16 @@ inline const char *axis_name(rammp::AxisId id) {
 /// for one boot or erased.
 inline esp_err_t g_init_err = ESP_OK;
 inline bool g_wiped = false;
+inline esp_err_t g_mount_err = ESP_OK; ///< after the wipe, if there was one
 
-inline bool load(AxisConfig &cfg, espp::Logger &logger) {
+inline bool g_mounted = false;
+
+/// Mount NVS once. The flight recorder (boot_record.hpp) mounts it at the top
+/// of app_main; load() finds it mounted then. Same init, same wipe rule.
+inline esp_err_t mount() {
+  if (g_mounted)
+    return g_mount_err;
+  g_mounted = true;
   esp_err_t err = nvs_flash_init();
   g_init_err = err;
   if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -110,6 +118,14 @@ inline bool load(AxisConfig &cfg, espp::Logger &logger) {
     g_wiped = true;
     err = nvs_flash_init();
   }
+  // g_init_err keeps what the first init said (bootlog shows it with g_wiped).
+  g_mount_err = err;
+  return err;
+}
+
+inline bool load(AxisConfig &cfg, espp::Logger &logger) {
+  mount();
+  const esp_err_t err = g_mount_err;
   if (err != ESP_OK) {
     logger.error("nvs: init failed ({})", esp_err_to_name(err));
     return false;

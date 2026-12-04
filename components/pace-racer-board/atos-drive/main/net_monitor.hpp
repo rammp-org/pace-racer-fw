@@ -192,6 +192,8 @@ public:
   uint32_t tx_frames() const { return s_tx_frames.load(std::memory_order_relaxed); }
   uint32_t tx_errors() const { return s_tx_errors.load(std::memory_order_relaxed); }
   uint32_t tcpip_beats() const { return s_tcpip_beats.load(std::memory_order_relaxed); }
+  /// The watchdog's current verdict (netwatch::Cause), for the flight recorder.
+  uint8_t cause_code() const { return (uint8_t)cause_.load(); }
 
   /// The watchdog's part of the PACE?net reply (health.hpp).
   void fill(health::Net &n) const {
