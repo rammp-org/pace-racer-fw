@@ -25,9 +25,9 @@
 // this board still held its old proxies (it then drops every new command).
 //
 // Network watchdog (D48, net_watch.hpp / net_monitor.hpp): a separate task
-// watches below RTPS (frames from the W5500, lwIP's tcpip thread, this link
-// task's tick) and restarts the ethernet driver, then the chip, when the
-// board's own network has died.
+// watches below RTPS (traffic addressed to this board, lwIP's tcpip thread,
+// this link task's tick) and restarts the ethernet driver, then the chip, when
+// the board's own network has died; the chip only when restart_ok_fn says so.
 
 #include <algorithm>
 #include <atomic>
@@ -76,6 +76,9 @@ struct Config {
   TuningFn on_tuning;      ///< same thread, same rule
   StateFn state_fn;        ///< sampled on the link task at publish time
   DriveFn drive_fn;        ///< sampled on the link task; unset = never rebuild on silence
+  /// A chip restart may happen now (D57, linkwatch::restart_allowed as the
+  /// supervisor task last decided it); unset = never. Read by netwd.
+  std::function<bool()> restart_ok_fn;
   std::string hostname{"pace-racer"};
   uint32_t publish_hz{20};
 };
@@ -342,6 +345,8 @@ private:
               const Drive d = cfg_.drive_fn ? cfg_.drive_fn() : Drive{};
               return linkwatch::drive_stopped(d.state, d.console_drive);
             },
+        .restart_ok = cfg_.restart_ok_fn,
+        .cmd_rx = [this]() { return counters_.rx.load(std::memory_order_relaxed); },
         .link_ticks = [this]() { return counters_.ticks.load(std::memory_order_relaxed); },
         .rtps_restarts = [this]() { return counters_.restarts.load(std::memory_order_relaxed); },
         .rtps_rebuilds = [this]() { return counters_.rebuilds.load(std::memory_order_relaxed); },

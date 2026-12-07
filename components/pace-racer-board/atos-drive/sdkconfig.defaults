@@ -145,3 +145,12 @@ CONFIG_RTPS_RECEIVE_BUFFER_SIZE=1472
 # default 5 s is margin for anything not found by that read.
 CONFIG_ESP_TASK_WDT_PANIC=y
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+
+# The RTC watchdog stays armed from the bootloader into app_main (D57). IDF
+# disables it just before app_main unless this is set; main/last_line.cpp then
+# re-arms it (30 s to a system reset, 5 s more to an RTC reset), app_main feeds
+# it at each boot stage, and after boot the supervisor task feeds it only while
+# the wheel is healthy. The option is read by the app's startup code, not the
+# bootloader, so an OTA is enough; the bootloaders on the wheels already arm it
+# (BOOTLOADER_WDT_ENABLE, 9 s, the default).
+CONFIG_BOOTLOADER_WDT_DISABLE_IN_USER_CODE=y

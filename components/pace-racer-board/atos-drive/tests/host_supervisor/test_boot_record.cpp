@@ -244,7 +244,8 @@ static void test_reply_size() {
     x.seq = 4000000000u + i; // ten digits, seq % kSlots == slot
     x.reason = 15;
     x.stage = ZERO_CAL;
-    x.flags = F_FAILED | F_FROM_RTC;
+    // the longest end name (D57) on every record
+    x.flags = with_end(F_FAILED | F_FROM_RTC, (uint8_t)selfrst::End::TWDT_SUPERVISOR);
     x.fw = (255u << 24) | (255u << 16) | 65535u;
     x.uptime_s = 0xFFFFFFFFu;
     x.heap_min = 0xFFFFFFFFu;
@@ -278,6 +279,7 @@ static void test_reply_size() {
     }
   }
   CHECK(boots_json(r, id, 0).find("\"fault\":255") != std::string::npos);
+  CHECK(boots_json(r, id, 1).find("\"end\":\"twdt_supervisor\"}") != std::string::npos);
   // driving: no flash read, only this boot's record from RAM
   const MemStore *ms = &st;
   const int reads0 = ms->reads;
@@ -287,6 +289,46 @@ static void test_reply_size() {
   CHECK(held.find("\"held\":3") != std::string::npos);
   CHECK(boots_json(r, id, 1, false).find("\"held\":4") != std::string::npos);
   std::printf("PACE?boots worst page %zu of %zu B\n", worst, health::kMaxReplyBytes);
+}
+
+/// D57: what ended a boot rides in flags bits 2..6, written by the next boot
+/// with the RTC fold; the layout and the other flags are untouched.
+static void test_end_bits() {
+  for (uint8_t e = 0; e < selfrst::kEndCount; e++)
+    for (uint8_t f : {0, (int)F_FAILED, (int)F_FROM_RTC, (int)(F_FAILED | F_FROM_RTC)}) {
+      const uint8_t g = with_end(f, e);
+      CHECK(end_of(g) == e);
+      CHECK((g & (F_FAILED | F_FROM_RTC)) == f);
+    }
+  CHECK(end_of(with_end(with_end(0, 15), 3)) == 3); // overwrites, does not OR
+  // The fold: boot 1 ran armed and was ended by the task watchdog; boot 2
+  // writes the RTC checkpoint with the end into boot 1's slot.
+  MemStore st;
+  Recorder a;
+  CHECK(a.begin(&st, kReasonPowerOn, 0x00040019, nullptr, 0));
+  Live in;
+  in.now_ms = 3000000;
+  in.uptime_s = 3000;
+  in.state = 1; // ARMED: no flash write, RTC only
+  a.poll(in, false);
+  Record rtc = a.mirror();
+  rtc.flags = with_end(rtc.flags, (uint8_t)selfrst::End::TWDT_SUPERVISOR);
+  rtc.seal();
+  Recorder b;
+  CHECK(b.begin(&st, 6 /*TASK_WDT*/, 0x00040019, &rtc, 0));
+  Record back;
+  CHECK(b.get(1, back));
+  CHECK(end_of(back.flags) == (uint8_t)selfrst::End::TWDT_SUPERVISOR);
+  CHECK((back.flags & F_FROM_RTC) != 0);
+  std::string j;
+  append_record(j, back);
+  CHECK(j.find("\"rtc\":1,\"end\":\"twdt_supervisor\"}") != std::string::npos);
+  // A record without an end prints no end key (as fw 0.4.24 did).
+  Record none = back;
+  none.flags = F_FROM_RTC;
+  j.clear();
+  append_record(j, none);
+  CHECK(j.find("\"end\"") == std::string::npos);
 }
 
 /// A store that takes `ms` per write, as an NVS write with a page erase can.
@@ -338,6 +380,7 @@ int main() {
   test_failing_store_never_stops_boot();
   test_rtc_fold_and_summary();
   test_wear_day();
+  test_end_bits();
   test_reply_size();
   test_reader_never_waits();
   if (g_fail) {

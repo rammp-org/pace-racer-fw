@@ -11,12 +11,18 @@
 //   tcpip_beats  a callback posted to lwIP's tcpip thread each tick.
 //   link_ticks   AtosLink's tick count (atoslink::Counters::ticks).
 //
-// Counted beside them, for diagnosis only (nothing decides on these): frames
-// addressed to this board's own MAC (rx_unicast), and frames lwIP handed to
-// the driver that it took (tx_frames) or refused (tx_errors), through a
-// counting wrapper on the netif's linkoutput. A board that still hears the
-// LAN's broadcasts while its own transmit path or unicast filter is dead
-// shows rx climbing with rx_unicast flat and tx_errors rising.
+// Since D57 the receive signal netwatch::Watch judges is rx_unicast (frames
+// addressed to this board's own MAC) plus MotorCommands, not every frame: a
+// board that still hears the LAN's broadcasts while its own transmit path or
+// unicast filter is dead shows rx climbing with rx_unicast flat (audit F2),
+// and that used to read as healthy. The same hook notes when the DHCP server
+// (the MIB) was last heard, whatever it sent, and remembers one other host on
+// the subnet that sends broadcasts or multicasts (the other wheel, the
+// Jetson): the ARP probes alternate between the two, so a live path gets a
+// unicast reply within a few seconds even while the MIB is off.
+// Counted beside them, for diagnosis only: every frame (rx_frames), and frames
+// lwIP handed to the driver that it took (tx_frames) or refused (tx_errors),
+// through a counting wrapper on the netif's linkoutput.
 //
 // W5500 register snapshot: once at start, at the first ARP probe of a silence,
 // and before a driver restart or a reboot (which carries it in the
@@ -37,8 +43,13 @@
 // The breadcrumb (RTC_NOINIT, survives esp_restart and panics, not power-on)
 // says which signal froze, with the counters, heap and RTPS state at the time.
 // It is logged at the next boot and reported in INFO / PACE? as
-// "last_net_reset" for that whole boot. Its streak counts silence reboots in
-// a row and clears once the network has been healthy for kStreakClearMs.
+// "last_net_reset" for that whole boot. Its streak counts quiet and no-lease
+// restarts in a row and clears once the network has been healthy for
+// kStreakClearMs. Besides it (D57): every tick copies the network as it stands
+// to RTC memory (lastline::netwd_snapshot, read back by PACE?restart after any
+// kind of reset), feeds netwd's task-watchdog entry, and a restart leaves a
+// lastline note. A stalled tcpip thread or link task ends in abort(), not
+// esp_restart(), so the core dump holds the stuck task's stack.
 
 #include <atomic>
 #include <chrono>
@@ -67,6 +78,7 @@
 #include "lwip/tcpip.h"
 
 #include "health.hpp"
+#include "last_line.hpp"
 #include "logger.hpp"
 #include "net_watch.hpp"
 #include "task.hpp"
@@ -81,7 +93,7 @@ struct Breadcrumb {
   uint32_t cause;        ///< netwatch::Cause
   uint32_t uptime_s;     ///< at the reboot
   uint32_t rx_frames;    ///< frames received this boot
-  uint32_t rx_silent_ms; ///< receive silence at the reboot
+  uint32_t rx_silent_ms; ///< quiet (nothing addressed to this board) at the reboot
   uint32_t tcpip_beats;
   uint32_t link_ticks;
   uint32_t eth_restarts;
@@ -97,8 +109,9 @@ struct Breadcrumb {
   health::W5500Regs w5500; ///< the chip's registers just before the reboot
   uint32_t check;
 
-  // "NET2": the layout above. A crumb left by an image with another layout
-  // ("NETW", fw <= 0.4.15) does not validate and is dropped.
+  // "NET2": the layout above (unchanged by D57; cause 4 is new). A crumb left
+  // by an image with another layout ("NETW", fw <= 0.4.15) does not validate
+  // and is dropped.
   static constexpr uint32_t kMagic = 0x4E455432;
   uint32_t sum() const {
     const auto *w = reinterpret_cast<const uint32_t *>(this);
@@ -124,13 +137,18 @@ public:
   static constexpr uint32_t kTickMs = 250;
   /// Stack of the short-lived thread that stops and starts the driver.
   static constexpr size_t kRestartStackBytes = 6144;
+  /// The DHCP server counts as heard for this long after its last frame. It
+  /// announces its RTPS participant every 2 s (espp's embedded default).
+  static constexpr uint32_t kMibHeardMs = 15000;
 
   struct Config {
     esp_eth_handle_t eth{nullptr};
     esp_netif_t *netif{nullptr};
     std::function<bool()> link_up;
     std::function<bool()> has_ip;
-    std::function<bool()> drive_stopped;
+    std::function<bool()> drive_stopped; ///< a driver restart may happen
+    std::function<bool()> restart_ok;    ///< a chip restart may happen (D57)
+    std::function<uint32_t()> cmd_rx;    ///< MotorCommands received so far
     std::function<uint32_t()> link_ticks;
     std::function<uint32_t()> rtps_restarts;
     std::function<uint32_t()> rtps_rebuilds;
@@ -147,15 +165,22 @@ public:
     if (s_crumb.valid()) {
       // Every boot leaves a valid crumb carrying only the streak; one with a
       // cause was written by reboot() just before this reset.
-      if (s_crumb.cause != (uint32_t)netwatch::Cause::NONE && reason == ESP_RST_SW) {
+      // A stall ends in abort() (reason PANIC), quiet and no lease in
+      // esp_restart() (reason SW).
+      const bool ours = reason == ESP_RST_SW || reason == ESP_RST_PANIC;
+      if (s_crumb.cause != (uint32_t)netwatch::Cause::NONE && ours) {
         last_ = s_crumb;
         have_last_ = true;
       }
-      streak_ = reason == ESP_RST_SW ? s_crumb.streak : 0;
+      streak_ = ours ? s_crumb.streak : 0;
     }
     s_crumb = {};
     s_crumb.streak = streak_;
     s_crumb.seal(); // a valid, empty crumb: only the streak carries over
+    // The MIB's address from the last boot, so a wheel restarted without a
+    // lease still knows whom to listen for.
+    if (selfrst::NetSnap last; lastline::last_snap(last) && last.mib_ip != 0)
+      s_mib_last.store(last.mib_ip, std::memory_order_relaxed);
   }
   ~Monitor() = default;
   Monitor(const Monitor &) = delete;
@@ -170,6 +195,8 @@ public:
     if (esp_eth_update_input_path(cfg_.eth, &Monitor::count_input, cfg_.netif) != ESP_OK)
       return false;
     snapshot(health::kAtStart);
+    if (!lastline::netwd_watch())
+      log_warn("netwd: no task-watchdog entry; netwd itself is unwatched");
     if (have_last_ && cfg_.logger)
       cfg_.logger->warn("netwd: the last reset was this watchdog's: {} | w5500 {}", last_json(),
                         w5500_json(last_.w5500));
@@ -242,24 +269,32 @@ public:
 
 private:
   static esp_err_t count_input(esp_eth_handle_t, uint8_t *buffer, uint32_t length, void *priv) {
+    const uint32_t now = pdTICKS_TO_MS(xTaskGetTickCount());
     s_rx_frames.fetch_add(1, std::memory_order_relaxed);
-    if (length >= sizeof(s_mac) && std::memcmp(buffer, s_mac, sizeof(s_mac)) == 0)
+    const netwatch::FrameInfo f = netwatch::inspect(buffer, length, s_mac);
+    if (f.to_us)
       s_rx_unicast.fetch_add(1, std::memory_order_relaxed);
+    // Who is on the LAN (D57): the DHCP server heard, whatever it sent; and
+    // one other host on this subnet that broadcasts, to probe while the MIB
+    // is quiet.
+    const uint32_t mib_last = s_mib_last.load(std::memory_order_relaxed);
+    if (f.src_ip != 0 && f.src_ip == mib_last) {
+      s_mib_heard_ms.store(now, std::memory_order_relaxed);
+      s_mib_heard_any.store(true, std::memory_order_relaxed);
+    } else if (netwatch::probe_candidate(f, mib_last, s_our_ip.load(std::memory_order_relaxed),
+                                         s_our_mask.load(std::memory_order_relaxed))) {
+      s_peer_ip.store(f.src_ip, std::memory_order_relaxed);
+    }
     // The receive budget (netwatch::RxBudget): a frame over it stops here.
     // Counted above all the same, so a flood is not silence to the watchdog.
-    // The MIB's frames always go on (IPv4 by source address, offset 26; ARP by
-    // sender address, offset 28): they carry MotorCommand. The buffer is the
-    // driver's malloc and would be freed by the netif glue; here by us. Then
-    // one tick asleep: this is the driver's receive task, whose loop does not
-    // block while the chip holds another frame, and while it sleeps the W5500
-    // buffers, and past 16 KB drops, what keeps arriving.
-    bool from_mib = false;
-    if (const uint32_t mib = s_mib_ip.load(std::memory_order_relaxed); mib != 0 && length >= 34) {
-      const uint16_t type = (uint16_t)(buffer[12] << 8 | buffer[13]);
-      const uint8_t *from = type == 0x0800 ? buffer + 26 : type == 0x0806 ? buffer + 28 : nullptr;
-      from_mib = from && std::memcmp(from, &mib, sizeof(mib)) == 0;
-    }
-    if (!from_mib && !s_budget.take(pdTICKS_TO_MS(xTaskGetTickCount()))) {
+    // The MIB's frames always go on: they carry MotorCommand. The buffer is
+    // the driver's malloc and would be freed by the netif glue; here by us.
+    // Then one tick asleep: this is the driver's receive task, whose loop does
+    // not block while the chip holds another frame, and while it sleeps the
+    // W5500 buffers, and past 16 KB drops, what keeps arriving.
+    const uint32_t mib = s_mib_ip.load(std::memory_order_relaxed);
+    const bool from_mib = mib != 0 && f.src_ip == mib;
+    if (!from_mib && !s_budget.take(now)) {
       s_rx_shed.fetch_add(1, std::memory_order_relaxed);
       free(buffer);
       vTaskDelay(1);
@@ -287,6 +322,11 @@ private:
       if (const struct dhcp *d = netif_dhcp_data(n); d && !ip_addr_isany(&d->server_ip_addr))
         mib = ip_2_ip4(&d->server_ip_addr)->addr;
     s_mib_ip.store(mib, std::memory_order_relaxed);
+    // Kept when the lease goes: the server to listen for while there is none.
+    if (mib != 0)
+      s_mib_last.store(mib, std::memory_order_relaxed);
+    s_our_ip.store(n ? ip4_addr_get_u32(netif_ip4_addr(n)) : 0, std::memory_order_relaxed);
+    s_our_mask.store(n ? ip4_addr_get_u32(netif_ip4_netmask(n)) : 0, std::memory_order_relaxed);
   }
 
   static err_t count_output(struct netif *n, struct pbuf *p) {
@@ -341,14 +381,18 @@ private:
     snap_s_ = (uint32_t)(esp_timer_get_time() / 1000000);
   }
 
-  /// On the tcpip thread: one ARP request to the DHCP server (the MIB), or to
-  /// the gateway if there is no DHCP state. A live LAN answers it.
+  /// On the tcpip thread: one ARP request, to another host heard on the LAN
+  /// every other time (s_probe_peer), else to the DHCP server (the MIB), or to
+  /// the gateway if there is no DHCP state. The reply is unicast to us.
   static void probe(void *arg) {
     auto *n = static_cast<struct netif *>(arg);
     if (!n || !netif_is_up(n) || ip4_addr_isany_val(*netif_ip4_addr(n)))
       return;
     ip4_addr_t target{};
-    if (const struct dhcp *d = netif_dhcp_data(n); d && !ip_addr_isany(&d->server_ip_addr))
+    if (const uint32_t peer = s_peer_ip.load(std::memory_order_relaxed);
+        peer != 0 && s_probe_peer.load(std::memory_order_relaxed))
+      ip4_addr_set_u32(&target, peer);
+    else if (const struct dhcp *d = netif_dhcp_data(n); d && !ip_addr_isany(&d->server_ip_addr))
       target = *ip_2_ip4(&d->server_ip_addr);
     else if (!ip4_addr_isany_val(*netif_ip4_gw(n)))
       target = *netif_ip4_gw(n);
@@ -362,25 +406,54 @@ private:
     const uint32_t now = (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now().time_since_epoch())
                              .count();
+    const uint32_t tick_ms = pdTICKS_TO_MS(xTaskGetTickCount());
+    const uint32_t mib = s_mib_last.load(std::memory_order_relaxed);
+    const bool heard_any = s_mib_heard_any.load(std::memory_order_relaxed);
+    const uint32_t heard_ago = tick_ms - s_mib_heard_ms.load(std::memory_order_relaxed);
     const netwatch::Input in{
         .now_ms = now,
         .link_up = cfg_.link_up ? cfg_.link_up() : false,
         .has_ip = cfg_.has_ip ? cfg_.has_ip() : false,
-        .rx_frames = rx_frames(),
+        .rx_unicast = rx_unicast(),
+        .cmd_rx = cfg_.cmd_rx ? cfg_.cmd_rx() : 0,
+        .mib_heard = mib != 0 && heard_any && heard_ago < kMibHeardMs,
         .tcpip_beats = tcpip_beats(),
         .link_ticks = cfg_.link_ticks ? cfg_.link_ticks() : 0,
         .drive_stopped = cfg_.drive_stopped ? cfg_.drive_stopped() : false,
+        .restart_ok = cfg_.restart_ok ? cfg_.restart_ok() : false,
         .streak = streak_,
     };
     const netwatch::Action a = watch_.step(in);
     // Shown only while judged (link and lease); reported raw on an action,
-    // where after a driver restart there is no lease but the silence counts.
-    const uint32_t raw_silent = watch_.rx_silent_ms(now);
+    // where after a driver restart there is no lease but the quiet counts.
+    const uint32_t raw_silent = watch_.quiet_ms(now);
     const uint32_t silent = in.link_up && in.has_ip ? raw_silent : 0;
     silent_ms_.store(silent);
     probes_.store(watch_.probes());
     eth_restarts_.store(watch_.eth_restarts());
     cause_.store(watch_.cause());
+
+    // For the next boot, whatever ends this one (D57), and the watchdogs.
+    {
+      selfrst::NetSnap ns;
+      ns.up_ms = (uint32_t)(esp_timer_get_time() / 1000);
+      ns.rx = rx_frames();
+      ns.rx_uni = in.rx_unicast;
+      ns.tx = tx_frames();
+      ns.tx_err = tx_errors();
+      ns.cmd = in.cmd_rx;
+      ns.quiet_ms = raw_silent;
+      ns.mib_ip = mib;
+      ns.mib_heard_ms = heard_any ? heard_ago : 0xFFFFFFFFu;
+      ns.probes = (uint16_t)std::min<uint32_t>(watch_.probes(), 0xFFFF);
+      ns.eth_restarts = (uint16_t)std::min<uint32_t>(watch_.eth_restarts(), 0xFFFF);
+      ns.link = in.link_up;
+      ns.lease = in.has_ip;
+      ns.cause = (uint8_t)watch_.cause();
+      ns.peer = s_peer_ip.load(std::memory_order_relaxed) != 0;
+      lastline::netwd_snapshot(ns);
+      lastline::netwd_tick();
+    }
 
     // Healthy for a minute: the reboot streak is over.
     if (in.link_up && in.has_ip && silent < 2000) {
@@ -410,6 +483,8 @@ private:
       // The first probe of a silence: what the chip looks like as it starts.
       if (raw_silent < watch_.policy().probe_after_ms + watch_.policy().probe_every_ms)
         snapshot(health::kAtProbe);
+      // Alternate: the MIB, then another host, then the MIB...
+      s_probe_peer.store((watch_.probes() & 1u) == 0, std::memory_order_relaxed);
       if (void *impl = esp_netif_get_netif_impl(cfg_.netif))
         tcpip_try_callback(&Monitor::probe, impl);
       break;
@@ -430,10 +505,11 @@ private:
 
   void restart_eth(uint32_t silent) {
     snapshot(health::kAtRestart);
-    log_warn("netwd: no frame received for {} ms despite ARP probes; restarting the ethernet "
-             "driver (#{}) | rx={} uni={} tx={} tx_err={} heap free {} largest {} | w5500 {}",
-             silent, watch_.eth_restarts(), rx_frames(), rx_unicast(), tx_frames(), tx_errors(),
-             heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+    log_warn("netwd: {} for {} ms (nothing addressed to this board despite ARP probes, or no "
+             "lease with the MIB heard); restarting the ethernet driver (#{}) | rx={} uni={} tx={} "
+             "tx_err={} heap free {} largest {} | w5500 {}",
+             netwatch::cause_name(watch_.cause()), silent, watch_.eth_restarts(), rx_frames(),
+             rx_unicast(), tx_frames(), tx_errors(), heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), w5500_json(snap_));
     if (restarting_.exchange(true))
       return; // the last restart is still stuck; the watch reboots on its own
@@ -475,11 +551,16 @@ private:
 
   [[noreturn]] void reboot(const netwatch::Input &in, uint32_t silent) {
     const netwatch::Cause c = watch_.cause();
+    const bool silence = c == netwatch::Cause::RX_SILENT || c == netwatch::Cause::NO_LEASE;
+    lastline::note(c == netwatch::Cause::NO_LEASE            ? selfrst::End::NET_NO_LEASE
+                   : c == netwatch::Cause::TCPIP_STALLED     ? selfrst::End::NET_TCPIP
+                   : c == netwatch::Cause::LINK_TASK_STALLED ? selfrst::End::NET_LINK_TASK
+                                                             : selfrst::End::NET_RX_SILENT);
     Breadcrumb b{};
-    b.streak = c == netwatch::Cause::RX_SILENT ? streak_ + 1 : streak_;
+    b.streak = silence ? streak_ + 1 : streak_;
     b.cause = (uint32_t)c;
     b.uptime_s = (uint32_t)(esp_timer_get_time() / 1000000);
-    b.rx_frames = in.rx_frames;
+    b.rx_frames = rx_frames();
     b.rx_silent_ms = silent;
     b.tcpip_beats = in.tcpip_beats;
     b.link_ticks = in.link_ticks;
@@ -499,6 +580,12 @@ private:
     s_crumb = b;
     log_warn("netwd: {}; rebooting | {}", netwatch::cause_name(c), json(b));
     std::this_thread::sleep_for(std::chrono::milliseconds(300)); // let the line out
+    // A stuck task: a panic, so the core dump (readable over ethernet) shows
+    // where it is stuck. Quiet or no lease: a plain restart.
+    if (c == netwatch::Cause::TCPIP_STALLED)
+      esp_system_abort("netwd: tcpip thread stalled");
+    if (c == netwatch::Cause::LINK_TASK_STALLED)
+      esp_system_abort("netwd: AtosLink task stalled");
     esp_restart();
   }
 
@@ -534,6 +621,17 @@ private:
   /// The MIB's IPv4 address as it is on the wire, 0 = not known; set on the
   /// tcpip thread, read by the driver's receive task.
   static inline std::atomic<uint32_t> s_mib_ip{0};
+  /// The DHCP server's address, kept while there is no lease (0 = never had one).
+  static inline std::atomic<uint32_t> s_mib_last{0};
+  /// When a frame from s_mib_last last arrived (tick ms), and whether one ever did.
+  static inline std::atomic<uint32_t> s_mib_heard_ms{0};
+  static inline std::atomic<bool> s_mib_heard_any{false};
+  /// Another host on this subnet heard broadcasting, to probe (0 = none yet).
+  static inline std::atomic<uint32_t> s_peer_ip{0};
+  /// This board's address and netmask (tcpip thread), for the subnet check.
+  static inline std::atomic<uint32_t> s_our_ip{0}, s_our_mask{0};
+  /// The next probe goes to s_peer_ip (set by the monitor, read by probe()).
+  static inline std::atomic<bool> s_probe_peer{false};
   static inline netwatch::RxBudget s_budget; ///< the driver's receive task only
   static inline uint8_t s_mac[6] =
       {}; ///< this board's ethernet MAC; set before the hook is installed

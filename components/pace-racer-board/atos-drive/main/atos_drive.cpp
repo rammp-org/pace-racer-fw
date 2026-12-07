@@ -86,6 +86,7 @@
 #include "boot_record.hpp"
 #include "drive_supervisor.hpp"
 #include "health.hpp"
+#include "last_line.hpp"
 #include "motor_params.hpp"
 #include "rest_hold.hpp"
 
@@ -1457,7 +1458,14 @@ void rec_begin(espp::Logger &logger) {
     logger.error("bootrec: NVS unavailable ({}); flight recorder off", esp_err_to_name(merr));
     return;
   }
-  if (!g_rec.begin(&g_rec_store, (uint8_t)reason, motor::kFwVersion, rtc_ok ? &s_rec_rtc : nullptr,
+  // What ended the last boot (lastline::begin, D57) goes into its record with
+  // the checkpoint the RTC kept; a power-on keeps neither.
+  bootrec::Record last = s_rec_rtc;
+  if (rtc_ok) {
+    last.flags = bootrec::with_end(last.flags, (uint8_t)lastline::last_end());
+    last.seal();
+  }
+  if (!g_rec.begin(&g_rec_store, (uint8_t)reason, motor::kFwVersion, rtc_ok ? &last : nullptr,
                    now_ms())) {
     logger.error("bootrec: first write failed; flight recorder off");
     return;
@@ -1470,12 +1478,14 @@ void rec_begin(espp::Logger &logger) {
               bootrec::stage_name(sm.last_incomplete_stage));
 }
 void rec_stage(bootrec::Stage s, bool write) {
+  lastline::boot_beat(); // app_main is alive: the RTC watchdog's boot feed (D57)
   g_rec.stage(s, write && rec_may_write(), now_ms());
   s_rec_rtc = g_rec.mirror();
 }
 void rec_failed() {
   g_rec.failed(now_ms());
   s_rec_rtc = g_rec.mirror();
+  lastline::give_up(); // mute as before, not a restart every 30 s (last_line.hpp)
 }
 /// Stream task, once a second.
 void rec_poll() {
@@ -1528,6 +1538,7 @@ std::string health_report(std::string_view what) {
     h.resets_panic = s_boot_count.panic;
     h.resets_wdt = s_boot_count.wdt;
     h.resets_brownout = s_boot_count.brownout;
+    h.last_end = selfrst::end_name(lastline::last_end());
     if (g_sup) {
       const auto st = g_sup->state();
       h.state = (int)st.state;
@@ -1589,6 +1600,12 @@ std::string health_report(std::string_view what) {
       page = (unsigned)(what[5] - '0');
     }
     return bootrec::boots_json(g_rec, health_identity(), page, rec_may_read());
+  }
+  if (what == "restart") {
+    selfrst::Report r;
+    r.id = health_identity();
+    lastline::fill(r);
+    return selfrst::restart_json(r);
   }
   if (what == "net") {
     health::Net n;
@@ -1667,6 +1684,9 @@ extern "C" void app_main(void) {
   espp::Logger logger({.tag = "sensorless", .level = espp::Logger::Verbosity::INFO});
   logger.info("Bootup — stage 1: synchronized sampler + FOC task (Clarke only, no rotation)");
   g_main_task = xTaskGetCurrentTaskHandle();
+  // What ended the last boot, before anything overwrites RTC memory; and the
+  // RTC watchdog, armed since the bootloader, re-armed for boot (D57).
+  lastline::begin();
   note_boot();
   // Flight recorder first, before anything that can hang (boot_record.hpp).
   rec_begin(logger);
@@ -1733,6 +1753,7 @@ extern "C" void app_main(void) {
                    "on? Retrying in 2 s\n",
                    ocp.raw, csa.raw, dcv.raw);
         std::this_thread::sleep_for(2s);
+        lastline::boot_beat(); // waiting for motor power is not a hang
         if (configure_drv(gd, ocp, csa, dcv)) {
           fmt::print("#DRV8353 recovered — continuing boot\n");
           break;
@@ -1960,10 +1981,29 @@ extern "C" void app_main(void) {
   // 100 Hz supervisor tick. Priority 6 on CPU0: above the stream/console
   // (default 0..5), well below the FOC task (20, CPU1). Absolute deadline so a
   // slow SPI coast write does not stretch the watchdog resolution.
+  //
+  // On the task watchdog (D57): espp::Task feeds it after every loop, so a
+  // supervisor stuck for 10 s (CONFIG_ESP_TASK_WDT_TIMEOUT_S; worst tick gap
+  // measured 1.7 s, at boot) panics: the gate driver goes off in the panic
+  // handler, a core dump is written, the chip restarts. Unconditional: with
+  // the supervisor stuck nothing applies commands or the command watchdog, so
+  // the bridge would keep its last target. After each tick it also decides
+  // whether a chip restart is allowed (linkwatch::restart_allowed) and feeds
+  // the RTC watchdog and netwd's task-watchdog entry by that (last_line.hpp).
   auto sup_task = espp::Task({.callback =
                                   [](std::mutex &m, std::condition_variable &cv) -> bool {
                                     static auto next = std::chrono::steady_clock::now();
                                     g_sup->tick();
+                                    {
+                                      const auto bs = g_sup->board_state();
+                                      const auto st = g_sup->state();
+                                      const bool console_drive =
+                                          st.mode == rammp::ControlMode::COAST &&
+                                          g_mode.load() != HOLD;
+                                      lastline::supervisor_tick(
+                                          (uint8_t)bs, linkwatch::restart_allowed(bs, console_drive,
+                                                                                  st.velocity));
+                                    }
                                     next += 10ms;
                                     const auto now = std::chrono::steady_clock::now();
                                     if (next <= now) {
@@ -1980,6 +2020,7 @@ extern "C" void app_main(void) {
                                               .core_id = 0},
                               .log_level = espp::Logger::Verbosity::WARN});
   sup_task.start();
+  lastline::set_supervisor_watched(sup_task.start_watchdog());
 
   // DHCP ethernet + RTPS. With the axis unassigned the link brings ethernet up
   // and stops there; 'axis <n>' followed by a reboot joins the topics.
@@ -2001,6 +2042,7 @@ extern "C" void app_main(void) {
                                    .console_drive = st.mode == rammp::ControlMode::COAST &&
                                                     g_mode.load() != HOLD};
           },
+      .restart_ok_fn = []() { return lastline::restart_ok(); },
       .hostname = std::string("pace-racer-") + axiscfg::axis_name(g_axis.axis_id),
       .publish_hz = motor::kStateHz,
   });
@@ -2401,6 +2443,8 @@ extern "C" void app_main(void) {
   // Boot is over and its log is out. From here on a sealed wheel does not make
   // any task wait for a UART nobody reads (R7); 'uq 0' brings the wait back.
   demo::DemoLink::uart_wait(!motor::kQuietConsole);
+  // The RTC watchdog is the supervisor task's to feed from here (D57).
+  lastline::boot_done();
 
   // USB-Serial-JTAG stdin is non-blocking: getchar() returns EOF when idle.
   char line[128];

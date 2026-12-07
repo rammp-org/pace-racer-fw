@@ -46,6 +46,7 @@
 #include <string>
 
 #include "health.hpp"
+#include "self_restart.hpp"
 
 namespace bootrec {
 
@@ -161,14 +162,24 @@ inline const char *state_name(uint8_t s) {
 }
 
 inline const char *net_name(uint8_t c) {
-  static const char *const kNames[] = {"none", "rx_silent", "tcpip_stalled", "link_task_stalled"};
-  return c < 4 ? kNames[c] : "?";
+  static const char *const kNames[] = {"none", "rx_silent", "tcpip_stalled", "link_task_stalled",
+                                       "no_lease"};
+  return c < 5 ? kNames[c] : "?";
 }
 
 enum Flags : uint8_t {
   F_FAILED = 1,   ///< app_main returned at `stage`: the board was mute after it
   F_FROM_RTC = 2, ///< the checkpoint was recovered from RTC memory at the next boot
 };
+/// Bits 2..6 of flags: what ended this boot (selfrst::End), written by the
+/// next boot when it folds the RTC checkpoint in (D57). 0 = not known. The
+/// layout is unchanged: older firmware ignores these bits.
+inline constexpr uint8_t kEndShift = 2;
+inline constexpr uint8_t kEndMask = 0x1F;
+inline uint8_t end_of(uint8_t flags) { return (uint8_t)(flags >> kEndShift) & kEndMask; }
+inline uint8_t with_end(uint8_t flags, uint8_t end) {
+  return (uint8_t)((flags & ~(kEndMask << kEndShift)) | ((end & kEndMask) << kEndShift));
+}
 
 /// One boot. 32 B: one NVS blob of one data entry.
 struct Record {
@@ -504,10 +515,13 @@ inline void append_record(std::string &out, const Record &r) {
                   r.uptime_s, state_name(r.state), r.fault);
   health::appendf(out,
                   "\"heap_min\":%" PRIu32 ",\"net\":\"%s\",\"ev\":\"%s\",\"n\":%u,\"soft\":%u,"
-                  "\"armed\":%u%s%s}",
+                  "\"armed\":%u%s%s",
                   r.heap_min, net_name(r.net), event_name(r.event), r.writes, r.soft, r.armed,
                   (r.flags & F_FAILED) ? ",\"failed\":1" : "",
                   (r.flags & F_FROM_RTC) ? ",\"rtc\":1" : "");
+  if (const uint8_t e = end_of(r.flags))
+    health::appendf(out, ",\"end\":\"%s\"", selfrst::end_name(e));
+  out += '}';
 }
 
 /// Header of a PACE?boots reply; the caller appends records (append_record,
