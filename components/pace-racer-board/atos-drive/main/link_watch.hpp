@@ -82,6 +82,31 @@ inline bool drive_stopped(rammp::BoardState s, bool console_drive) {
   return false;
 }
 
+/// Below this shaft speed the wheel counts as at rest for a chip restart
+/// (0.5 rad/s, about 5 rpm). A boot runs the bridge at centred duty for the
+/// zero-current calibration, which brakes a rolling wheel and can fail the
+/// calibration (audit F4), so a restart waits for the wheel to stand still.
+inline constexpr float kRestartMaxRadS = 0.5f;
+
+/// A chip restart (D57) may happen now: stricter than drive_stopped(), because
+/// a restart also releases a hold. `state` is the supervisor's own state
+/// (Supervisor::board_state(), where a soft timeout reads HOLDING, not the
+/// FAULT it reports to the MIB after 1 s).
+///  - DISARMED: the bridge is already Hi-Z; a restart changes nothing at the wheel.
+///  - FAULT: latched. After a command loss that is the 60 s hard timeout
+///    (kWatchdogHardMs), by which time the MIB has long seen the wheel silent
+///    or faulted, stopped the other wheel and gone to IDLE.
+///  - HOLDING, SAFE_STOPPING, ARMED: never. The soft hold is what keeps the
+///    wheel from rolling while the MIB may still come back.
+/// Never with a console command driving, and never while the wheel turns.
+inline bool restart_allowed(rammp::BoardState s, bool console_drive, float velocity_rad_s) {
+  if (console_drive)
+    return false;
+  if (s != rammp::BoardState::DISARMED && s != rammp::BoardState::FAULT)
+    return false;
+  return velocity_rad_s < kRestartMaxRadS && velocity_rad_s > -kRestartMaxRadS;
+}
+
 class Watch {
 public:
   explicit Watch(Policy p = {})

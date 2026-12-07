@@ -11,6 +11,8 @@
 //                 RTPS counters and table occupancy
 //   PACE?stacks   bytes of each task's stack never used, and how old that
 //                 reading is
+//   PACE?restart  what ended the last boot and the network as it was then,
+//                 and the watchdogs as they stand (self_restart.hpp, D57)
 //
 // A firmware older than this answers all four with the "PACE?" reply (it
 // matches on the first five bytes), so a logger can tell by the keys.
@@ -135,6 +137,8 @@ struct Health {
   // Resets since power-on (RTC memory; a power cycle starts again at 1).
   const char *reset_reason{""};
   uint32_t boots{0}, resets_sw{0}, resets_panic{0}, resets_wdt{0}, resets_brownout{0};
+  // What ended the last boot (selfrst::End name, D57); PACE?restart has the detail.
+  const char *last_end{"none"};
   // Supervisor.
   int state{0}, mode{0}, fault{0};
   uint32_t cmd_age_ms{0};
@@ -179,8 +183,9 @@ inline std::string health_json(const Health &h) {
           h.heap_free, h.heap_min, h.heap_largest, h.heap_largest_age_s);
   appendf(s,
           ",\"boot\":{\"reason\":\"%.12s\",\"boots\":%" PRIu32 ",\"sw\":%" PRIu32
-          ",\"panic\":%" PRIu32 ",\"wdt\":%" PRIu32 ",\"brownout\":%" PRIu32 "}",
-          h.reset_reason, h.boots, h.resets_sw, h.resets_panic, h.resets_wdt, h.resets_brownout);
+          ",\"panic\":%" PRIu32 ",\"wdt\":%" PRIu32 ",\"brownout\":%" PRIu32 ",\"end\":\"%.16s\"}",
+          h.reset_reason, h.boots, h.resets_sw, h.resets_panic, h.resets_wdt, h.resets_brownout,
+          h.last_end);
   appendf(s,
           ",\"drive\":{\"state\":%d,\"mode\":%d,\"fault\":%d,\"cmd_age_ms\":%" PRIu32
           ",\"tick_gap_max_ms\":%" PRIu32 "}",

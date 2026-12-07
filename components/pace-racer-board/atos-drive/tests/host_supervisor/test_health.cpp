@@ -77,6 +77,7 @@ static void test_health() {
   h.heap_free = h.heap_min = h.heap_largest = h.heap_largest_age_s = big;
   h.reset_reason = "TASK_WDT_LONGER";
   h.boots = h.resets_sw = h.resets_panic = h.resets_wdt = h.resets_brownout = big;
+  h.last_end = "twdt_supervisor_and_more"; // cut to 16
   h.state = h.mode = h.fault = -2147483647 - 1;
   h.cmd_age_ms = h.tick_gap_max_ms = big;
   h.sampler_enabled = true;
@@ -102,6 +103,8 @@ static void test_health() {
         "\"seq_lost\":", "\"wd_trips\":", "\"console\":{",
         "\"uart_dropped\":", "\"log_dropped\":", "\"log_peak\":"})
     CHECK(has(s, key));
+  // What ended the last boot (D57), cut to 16.
+  CHECK(has(s, "\"brownout\":4294967295,\"end\":\"twdt_supervisor_\"}"));
   // The flight recorder's summary (boot_record.hpp), its stage name cut to 10.
   CHECK(has(s, "\"rec\":{\"on\":1,"));
   CHECK(has(s, "\"last_incomplete\":\"first_cmd_\""));
@@ -114,6 +117,7 @@ static void test_health() {
   const std::string z = health::health_json(health::Health{});
   CHECK(well_formed(z));
   CHECK(has(z, "\"wd_trips\":0"));
+  CHECK(has(z, "\"brownout\":0,\"end\":\"none\"}"));
   CHECK(has(z, "\"rec\":{\"on\":0,\"seq\":0,\"since_power_on\":0,\"incomplete\":0,"
                "\"last_incomplete\":\"none\",\"last_incomplete_seq\":0}"));
   CHECK(has(z, "\"soft\":0,\"recovered\":0,\"hard\":0,\"soft_max_ms\":0,\"soft_now\":0}"));

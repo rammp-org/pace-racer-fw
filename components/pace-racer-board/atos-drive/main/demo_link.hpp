@@ -60,6 +60,7 @@
 #include "coredump.hpp"
 #include "coredump_service.hpp"
 #include "dispatcher_worker.hpp"
+#include "last_line.hpp"
 #include "logger.hpp"
 #include "ota.hpp"
 #include "ota_service.hpp"
@@ -371,6 +372,7 @@ private:
       usb_.write_vendor(espp::stream_frame::build_frame(true, kSystemModule, kSystemOk,
                                                         std::span<const uint8_t>(&which, 1)));
       logger_.warn("reset requested over USB");
+      lastline::note(selfrst::End::OPERATOR_USB); // PACE?restart: an operator's reset (D57)
       std::thread([] {
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         esp_restart();

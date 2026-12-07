@@ -77,6 +77,7 @@
 
 #include "demo_link.hpp" // module ids and message types, shared with USB
 #include "health.hpp"
+#include "last_line.hpp"
 #include "log_ring.hpp"
 
 namespace demo {
@@ -457,6 +458,7 @@ private:
       send(espp::stream_frame::build_frame(true, kSystemModule, kSystemOk,
                                            std::span<const uint8_t>(&which, 1)));
       logger_.warn("reset requested over ethernet");
+      lastline::note(selfrst::End::OPERATOR_ETH); // PACE?restart: an operator's reset (D57)
       std::thread([] {
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         esp_restart();
