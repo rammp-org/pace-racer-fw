@@ -272,6 +272,7 @@ private:
     if (retry_pending_ && now_ms() - retry_from_ms_ >= 5000)
       retry_pending_ = false;
     if (want_up_ && !watch_.holding_down(now_ms()) && !retry_pending_) {
+      // cppcheck-suppress shadowFunction ; this->ip() named on purpose
       const std::string ip = this->ip();
       if (suspended_.load() || ip.empty() || cfg_.axis == rammp::AxisId::UNASSIGNED) {
         want_up_ = false;

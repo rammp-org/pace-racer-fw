@@ -699,6 +699,23 @@ float cmd_twist_slow(float t) { return t < 2.0f ? planned(t, 0.9f) : 0.6f * kRad
 float cmd_six_rpm(float t) { return std::min(6.0f, 70.7f * t); }
 float cmd_zero(float) { return 0.0f; }
 float cmd_go_stop(float t) { return t < 2.5f ? planned(t, 2.0f) : 0.0f; }
+constexpr int kStartCmds = 5;
+/// The normal-start commands by index (a switch, not a table of function
+/// pointers, which cppcheck cannot parse).
+CmdFn start_cmd(int c) {
+  switch (c) {
+  case 0:
+    return cmd_start;
+  case 1:
+    return cmd_start_planned;
+  case 2:
+    return cmd_slow_planned;
+  case 3:
+    return cmd_steady;
+  default:
+    return cmd_big;
+  }
+}
 
 void print_row(const char *name, const Result &b, const Result &a) {
   auto rs = [](float rpm) { return rpm / kRadSToRpm; };
@@ -839,13 +856,17 @@ static void test_simulation() {
   for (float ts : {45.0f, 50.0f}) {
     Plant pl;
     pl.Ts = ts;
-    for (CmdFn f : {cmd_drop, cmd_zero_after}) {
-      const Result b = run(kOff, kStallTicksOff, pl, f, 10.0f, kRampMib);
-      const Result a = run(kOn, motor::kStallTicks, pl, f, 10.0f, kRampMib);
+    struct Drop {
+      CmdFn fn;
+      const char *what;
+    };
+    const Drop drops[] = {{cmd_drop, "1.6 -> 0.39 rad/s at 1.8 s"},
+                          {cmd_zero_after, "1.6 -> 0 rad/s at 1.8 s"}};
+    for (const Drop &d : drops) {
+      const Result b = run(kOff, kStallTicksOff, pl, d.fn, 10.0f, kRampMib);
+      const Result a = run(kOn, motor::kStallTicks, pl, d.fn, 10.0f, kRampMib);
       char name[48];
-      std::snprintf(name, sizeof(name), "%s, Ts %.0f",
-                    f == cmd_drop ? "1.6 -> 0.39 rad/s at 1.8 s" : "1.6 -> 0 rad/s at 1.8 s",
-                    (double)ts);
+      std::snprintf(name, sizeof(name), "%s, Ts %.0f", d.what, (double)ts);
       print_row(name, b, a);
       std::printf("      integrator 0.3 s after the drop %.1f / %.1f A; breakaways after %d\n",
                   (double)b.integ_probe, (double)a.integ_probe, a.breakaways);
@@ -875,7 +896,8 @@ static void test_simulation() {
             easy.Ts = ts;
             easy.Tk = 0.67f * ts;
             easy.th = phase * kStepRad;
-            for (CmdFn f : {cmd_start, cmd_start_planned, cmd_slow_planned, cmd_steady, cmd_big}) {
+            for (int c = 0; c < kStartCmds; c++) {
+              const CmdFn f = start_cmd(c);
               for (float ramp : {kRampMib, motor::kMaxAccelRpmS, 30.0f}) {
                 const Result b =
                     run(kOff, kStallTicksOff, easy, f, 2.0f, ramp, motor::kMaxAmps, true);
@@ -892,6 +914,7 @@ static void test_simulation() {
                 const float goal = 0.9f * a.cmd_trace.back() / kRadSToRpm;
                 auto reach = [&](const std::vector<float> &w) {
                   for (size_t k = 0; k < w.size(); k++)
+                    // cppcheck-suppress useStlAlgorithm ; an index, not an element, is wanted
                     if (w[k] >= goal)
                       return k * 0.001f;
                   return 2.0f;

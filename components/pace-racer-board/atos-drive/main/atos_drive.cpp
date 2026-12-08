@@ -749,7 +749,9 @@ IRAM_ATTR void foc_task_fn(void *) {
     static bool stop_requested = false;
     static float h_set = 0.0f, h_integ = 0.0f, h_time = 0.0f; // HALL-mode speed loop
     static float h_iq = 0.0f; // last HALL iq reference, the slew limit's state
+    // cppcheck-suppress variableScope ; static: the rest hold's state across FOC ticks
     static bool h_rest = false, h_rest_slipped = false; // speed-loop rest hold (see HALL_SPEED)
+    // cppcheck-suppress variableScope ; static: the rest hold's state across FOC ticks
     static int h_rest_steps = 0;
     const int mode = g_mode.load(std::memory_order_relaxed);
 
@@ -3319,6 +3321,7 @@ extern "C" void app_main(void) {
       // isl <A/ms> — HALL-mode iq slew (D40), rising |iq| only. Up to the hard
       // ceiling; 0 = off only where the profile has none, so a console line
       // cannot take the chair's limit away (a reflash can).
+      // cppcheck-suppress knownConditionTrueFalse ; true on profiles without a slew, by design
       a = (a <= 0.0f && motor::kIqSlewAPerMs <= 0.0f) ? 0.0f
                                                        : std::clamp(a, 0.1f, motor::kMaxIqSlewAPerMs);
       g_iq_slew.store(a);

@@ -66,6 +66,7 @@ struct Sim {
   int count(Action a) const {
     int n = 0;
     for (const auto &e : acts)
+      // cppcheck-suppress useStlAlgorithm
       n += e.second == a;
     return n;
   }
