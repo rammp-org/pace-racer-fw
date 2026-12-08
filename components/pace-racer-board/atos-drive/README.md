@@ -249,8 +249,10 @@ Hub20 since D58 (fw 0.4.26, `main/stuck_wheel.hpp`): a wheel asked to move
 (target and setpoint over 10 rpm) that takes no hall step for 0.30 s is
 *stuck*. While stuck the speed setpoint holds at 15 rpm instead of ramping to
 the command, the integrator ramps at 10 A/s toward a 20 A clamp (never above
-the ceiling in force), and the first hall step past where it stuck restarts the
-ramp from there with the integrator scaled once by 0.7 (also when the command
+the ceiling in force; the ramp pauses, and the error integrates as usual,
+while the wheel is faster than the hold), and the third net hall step past
+where it stuck (more than the stall guard's 2-step "no motion", so a blocked
+wheel bouncing on a spring stays stuck) restarts the ramp from there with the integrator scaled once by 0.7 (also when the command
 drops under 10 rpm or reverses while stuck). The stall guard judges "pushing"
 against the clamp in force and its window is 3 s. FAULT(STALL) then clears
 itself to DISARMED after 1 s of a fresh "stop" command (DISARMED, ESTOP,

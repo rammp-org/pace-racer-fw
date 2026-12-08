@@ -21,8 +21,8 @@
 //              Wanted = the target and the ramped setpoint both above
 //              min_target_rpm in the same direction (the setpoint too, so a
 //              slow ramp from rest is not counted as stuck time). Ends on the
-//              first hall step past where the wheel stuck, in the commanded
-//              direction (BREAKAWAY), or when motion is no longer wanted in
+//              break_steps-th net hall step past where the wheel stuck, in
+//              the commanded direction (BREAKAWAY), or when motion is no longer wanted in
 //              that direction: the command fell to the threshold or reversed
 //              (RELEASED).
 //   Hold       while stuck the setpoint ramps to hold_rpm (or the target, if
@@ -31,7 +31,11 @@
 //              that is higher, at the command's acceleration limit as
 //              everywhere else: the error at breakaway is the hold speed.
 //   Ramp       while stuck the integrator moves toward its clamp at ramp_a_s
-//              instead of integrating the (now small) error.
+//              instead of integrating the (now small) error, but only while
+//              the wheel is no faster than the held setpoint (error in the
+//              commanded direction or zero). A wheel that rolled back and now
+//              recovers faster than the hold integrates its error as usual,
+//              inside the stuck clamp, so the ramp never adds current to it.
 //   Clamp      while stuck the integrator is clamped at min(amps, integ_amps);
 //              moving, at amps as before.
 //   Bleed      at BREAKAWAY and RELEASED the integrator is scaled once by keep.
@@ -69,12 +73,19 @@ struct Params {
   float ramp_a_s{0.0f};       ///< integrator ramp while stuck, A/s; 0 = integrate the error
   float integ_amps{0.0f};     ///< integrator clamp while stuck, A; 0 = amps
   float keep{1.0f};           ///< integrator kept at BREAKAWAY / RELEASED; 1 = all
+  int break_steps{1};         ///< net steps in the commanded direction = BREAKAWAY; 1 = first
 };
+
+/// Net hall steps over a stall window that still count as "no motion" (a
+/// hand-held wheel bounces). A breakaway must need more than this
+/// (Params::break_steps), or a bouncing blocked wheel is bled every bounce and
+/// the guard's window never closes.
+inline constexpr int kStallNoMotionSteps = 2;
 
 enum class Event : uint8_t {
   NONE = 0,
   STUCK = 1,     ///< became stuck this tick
-  BREAKAWAY = 2, ///< stuck -> moving: a hall step in the commanded direction
+  BREAKAWAY = 2, ///< stuck -> moving: break_steps net steps in the commanded direction
   RELEASED = 3,  ///< stuck, and the command fell to the threshold or reversed
 };
 
@@ -109,7 +120,7 @@ public:
       return Event::NONE;
     }
     stuck_s_ = std::min(stuck_s_ + dt, 1.0e4f);
-    if ((steps - ref_steps_) * dir_ >= 1) {
+    if ((steps - ref_steps_) * dir_ >= std::max(p.break_steps, 1)) {
       stuck_ = false;
       return Event::BREAKAWAY;
     }
@@ -145,18 +156,31 @@ public:
   }
 
   /// This tick's integrator. ki = 0 is "integrator off" (held at 0) as before.
-  /// While stuck with a ramp: toward dir * clamp at ramp_a_s; otherwise the
-  /// loop's own ki * err integration. Either way inside +-integ_clamp().
+  /// While stuck with a ramp and the error in the commanded direction (or 0):
+  /// toward dir * clamp at ramp_a_s. Otherwise, stuck or not, the loop's own
+  /// ki * err integration. Either way inside +-integ_clamp().
   float integrate(const Params &p, float integ, float ki, float err_rpm, float amps,
                   float dt) const {
     if (ki <= 0.0f)
       return 0.0f;
     const float c = integ_clamp(p, amps);
-    if (stuck_ && p.ramp_a_s > 0.0f) {
+    if (stuck_ && p.ramp_a_s > 0.0f && (float)dir_ * err_rpm >= 0.0f) {
       const float step = p.ramp_a_s * dt;
       return std::clamp(integ + std::clamp((float)dir_ * c - integ, -step, step), -c, c);
     }
     return std::clamp(integ + ki * err_rpm * dt, -c, c);
+  }
+
+  /// The D40 slew anti-windup puts back last tick's integrator. Last tick's
+  /// value may sit above this tick's stuck clamp (the tick the wheel went
+  /// stuck, or the ceiling folded), so it is clamped again here; moving, it is
+  /// returned as is (as before D58). The bleed is applied before last tick's
+  /// value is taken, so putting it back never undoes the bleed.
+  float restore(const Params &p, float integ_prev, float amps) const {
+    if (!stuck_)
+      return integ_prev;
+    const float c = integ_clamp(p, amps);
+    return std::clamp(integ_prev, -c, c);
   }
 
   /// Setpoint at BREAKAWAY: the held setpoint, or the measured speed if the
@@ -194,7 +218,7 @@ public:
       return false;
     ticks_ = 0; // next window
     last_progress_ = steps - ref_steps_;
-    return std::abs(last_progress_) <= 2;
+    return std::abs(last_progress_) <= kStallNoMotionSteps;
   }
   void reset() { ticks_ = 0; }
   int ticks() const { return ticks_; }

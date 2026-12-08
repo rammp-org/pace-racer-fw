@@ -313,6 +313,12 @@ inline constexpr float kStuckIntegAmps = 20.0f;
 // Integrator kept at a breakaway (and when the command drops or reverses while
 // stuck), once. Off: 1.
 inline constexpr float kBreakawayKeep = 0.7f;
+// Net hall steps past where the wheel stuck, in the commanded direction, that
+// count as a breakaway. Above the stall guard's 2-step "no motion" tolerance,
+// so a blocked wheel with compliance (tyre on a curb, a hand on the rim) that
+// steps +-1 or +-2 as the current rises and falls stays stuck, and the guard's
+// window is never broken by a bleed. Off: 1 (the first step).
+inline constexpr int kStuckBreakSteps = 3;
 // Stall guard window, FOC ticks at 20 kHz. Off: 40000 (2 s).
 inline constexpr int kStallTicks = 60000;
 // A STALL fault clears itself to DISARMED once the command has asked for no
@@ -330,6 +336,7 @@ inline constexpr float kStuckHoldRpm = 0.0f;
 inline constexpr float kStuckRampApS = 0.0f;
 inline constexpr float kStuckIntegAmps = 0.0f;
 inline constexpr float kBreakawayKeep = 1.0f;
+inline constexpr int kStuckBreakSteps = 1;
 inline constexpr int kStallTicks = 40000;
 inline constexpr uint32_t kStallAutoClearMs = 0;
 inline constexpr uint32_t kStallLatchCount = 1;
@@ -342,6 +349,7 @@ static_assert(kStuckNoStepS == 0.0f || kStuckHoldRpm == 0.0f ||
               "kStuckNoStepS must cover several hall steps at the hold speed");
 static_assert(kStuckHoldRpm == 0.0f || kStuckHoldRpm > kStuckMinTargetRpm,
               "the hold speed must stay above the stall guard's kStallMinSetRpm");
+static_assert(kStuckBreakSteps >= 1, "a breakaway needs at least one step");
 static_assert(kStallLatchCount >= 1 && kStallLatchCount <= 8, "stuck::kMaxLatchCount");
 
 // MotorTuning bounds (D37). The wire carries SI (A per rad/s, A per rad, Hz);

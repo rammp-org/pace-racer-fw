@@ -45,7 +45,8 @@ static constexpr Params kOn{.no_step_s = motor::kStuckNoStepS,
                             .hold_rpm = motor::kStuckHoldRpm,
                             .ramp_a_s = motor::kStuckRampApS,
                             .integ_amps = motor::kStuckIntegAmps,
-                            .keep = motor::kBreakawayKeep};
+                            .keep = motor::kBreakawayKeep,
+                            .break_steps = motor::kStuckBreakSteps};
 static constexpr Params kOff{.min_target_rpm = motor::kStuckMinTargetRpm}; // every other field off
 static constexpr float kDt = 50.0e-6f;                                     // FOC tick, 20 kHz
 static constexpr int kStallTicksOff = 40000;                               // 2 s, before D58
@@ -85,11 +86,14 @@ static void test_detector() {
     // Clamp: the stuck clamp, never above amps (a folded ceiling wins).
     CHECK(d.integ_clamp(kOn, 30.0f) == motor::kStuckIntegAmps);
     CHECK(d.integ_clamp(kOn, 15.0f) == 15.0f);
-    // A backward step does not end it; the first step past the stuck point does.
+    // A backward step does not end it, nor do steps the stall guard calls no
+    // motion; the kStuckBreakSteps-th net step past the stuck point does.
     CHECK(d.update(kOn, 20.0f, 20.0f, 6, 0.0f, kDt) == Event::NONE);
     CHECK(d.update(kOn, 20.0f, 20.0f, 7, 0.0f, kDt) == Event::NONE); // back where it stuck
+    for (int k = 1; k < motor::kStuckBreakSteps; k++)
+      CHECK(d.update(kOn, 20.0f, 20.0f, 7 + k, 0.0f, kDt) == Event::NONE);
     CHECK(d.stuck());
-    CHECK(d.update(kOn, 20.0f, 20.0f, 8, 0.0f, kDt) == Event::BREAKAWAY);
+    CHECK(d.update(kOn, 20.0f, 20.0f, 7 + motor::kStuckBreakSteps, 0.0f, kDt) == Event::BREAKAWAY);
     CHECK(!d.stuck());
     CHECK(d.goal_rpm(kOn, 20.0f) == 20.0f);
     // Resume from the measured speed, inside [0, |target|] in the commanded direction.
@@ -99,8 +103,18 @@ static void test_detector() {
     CHECK(d.resume_rpm(20.0f, 18.0f, 15.0f) == 18.0f);
     CHECK(d.resume_rpm(20.0f, 40.0f, 15.0f) == 20.0f);
     // Re-sticking needs no_step_s without a step again: one tick after the step, no.
-    CHECK(d.update(kOn, 20.0f, 20.0f, 8, kDt, kDt) == Event::NONE);
+    CHECK(d.update(kOn, 20.0f, 20.0f, 7 + motor::kStuckBreakSteps, kDt, kDt) == Event::NONE);
     CHECK(!d.stuck());
+  }
+  // Off value of break_steps: the first step, as before.
+  {
+    Params p = kOn;
+    p.break_steps = 1;
+    Detector d;
+    for (int i = 0; i < 8000; i++)
+      d.update(p, 20.0f, 20.0f, 0, 10.0f, kDt);
+    CHECK(d.stuck());
+    CHECK(d.update(p, 20.0f, 20.0f, 1, 0.0f, kDt) == Event::BREAKAWAY);
   }
   // Reverse direction: the same in the negative sense.
   {
@@ -110,7 +124,8 @@ static void test_detector() {
     CHECK(d.stuck() && d.dir() == -1);
     CHECK(d.goal_rpm(kOn, -20.0f) == -motor::kStuckHoldRpm);
     CHECK(d.update(kOn, -20.0f, -20.0f, 1, 0.0f, kDt) == Event::NONE); // wrong way
-    CHECK(d.update(kOn, -20.0f, -20.0f, -1, 0.0f, kDt) == Event::BREAKAWAY);
+    CHECK(d.update(kOn, -20.0f, -20.0f, -motor::kStuckBreakSteps + 1, 0.0f, kDt) == Event::NONE);
+    CHECK(d.update(kOn, -20.0f, -20.0f, -motor::kStuckBreakSteps, 0.0f, kDt) == Event::BREAKAWAY);
     CHECK(d.resume_rpm(-20.0f, -5.0f, -15.0f) == -15.0f);
     CHECK(d.resume_rpm(-20.0f, -17.0f, -15.0f) == -17.0f);
   }
@@ -185,6 +200,75 @@ static void test_detector() {
     // Wrong sign (a reversal): moves toward +clamp at the ramp, through zero.
     CHECK(std::fabs(d.integrate(kOn, -5.0f, 0.6f, 15.0f, 30.0f, 0.1f) - (-4.0f)) < 1e-4f);
     CHECK(d.integrate(kOn, 5.0f, 0.0f, 15.0f, 30.0f, kDt) == 0.0f);
+    // Faster than the hold (error against the commanded direction): no ramp,
+    // the loop's own ki * err, inside the stuck clamp.
+    CHECK(std::fabs(d.integrate(kOn, 18.0f, 0.6f, -15.0f, 30.0f, 0.1f) - 17.1f) < 1e-4f);
+    CHECK(d.integrate(kOn, 19.9f, 0.6f, -1.0f, 30.0f, kDt) < 19.9f);
+    CHECK(d.integrate(kOn, 25.0f, 0.6f, -1.0f, 30.0f, kDt) == motor::kStuckIntegAmps);
+  }
+  // Review B: stuck, rolled back 20 steps (slope), then forward at twice the
+  // hold speed. Still stuck until past where it stuck, and the integrator
+  // falls while the wheel is faster than the held setpoint.
+  {
+    Detector d;
+    int steps = 0;
+    float integ = 0;
+    for (int i = 0; i < 8000; i++)
+      d.update(kOn, 20.0f, 20.0f, steps, 10.0f, kDt);
+    CHECK(d.stuck());
+    const float hold = motor::kStuckHoldRpm;
+    for (int i = 0; i < 20000; i++) // 1 s pushing, not moving: ramps
+      integ = d.integrate(kOn, integ, 0.6f, hold, 30.0f, kDt);
+    // roll back 20 steps at -10 rpm: the error is in the commanded direction, still ramps
+    const float step_s_back = 60.0f / (10.0f * 6.0f * motor::kPolePairs);
+    float since = 0;
+    while (steps > -20) {
+      since += kDt;
+      if (since >= step_s_back) {
+        since = 0;
+        steps--;
+      }
+      CHECK(d.update(kOn, 20.0f, 20.0f, steps, since, kDt) == Event::NONE);
+      const float prev = integ;
+      integ = d.integrate(kOn, integ, 0.6f, hold - (-10.0f), 30.0f, kDt);
+      CHECK(integ >= prev && integ <= motor::kStuckIntegAmps);
+    }
+    // forward at 2 x hold: faster than the setpoint, so the integrator falls
+    const float fwd = 2.0f * hold;
+    const float step_s_fwd = 60.0f / (fwd * 6.0f * motor::kPolePairs);
+    const float at_turn = integ;
+    bool rose = false;
+    Event ev = Event::NONE;
+    while (ev != Event::BREAKAWAY) {
+      since += kDt;
+      if (since >= step_s_fwd) {
+        since = 0;
+        steps++;
+      }
+      ev = d.update(kOn, 20.0f, 20.0f, steps, since, kDt);
+      if (ev != Event::NONE && ev != Event::BREAKAWAY)
+        break;
+      const float prev = integ;
+      integ = d.integrate(kOn, integ, 0.6f, hold - fwd, 30.0f, kDt);
+      rose = rose || integ > prev;
+    }
+    std::printf("  rolled back 20 steps, forward at %.0f rpm: integrator %.1f -> %.1f A at "
+                "breakaway (step %d)\n",
+                (double)fwd, (double)at_turn, (double)integ, steps);
+    CHECK(ev == Event::BREAKAWAY && steps == motor::kStuckBreakSteps);
+    CHECK(!rose && integ < at_turn);
+  }
+  // The slew anti-windup's restore keeps the stuck clamp (D40 x D58).
+  {
+    Detector d;
+    CHECK(d.restore(kOn, 25.0f, 30.0f) == 25.0f); // moving: as before
+    for (int i = 0; i < 8000; i++)
+      d.update(kOn, 20.0f, 20.0f, 0, 10.0f, kDt);
+    CHECK(d.stuck());
+    CHECK(d.restore(kOn, 25.0f, 30.0f) == motor::kStuckIntegAmps);
+    CHECK(d.restore(kOn, -25.0f, 30.0f) == -motor::kStuckIntegAmps);
+    CHECK(d.restore(kOn, 12.0f, 30.0f) == 12.0f);
+    CHECK(d.restore(kOn, 18.0f, 15.0f) == 15.0f); // folded ceiling
   }
 }
 
@@ -324,9 +408,25 @@ struct Plant {
   float w{0}, th{0};
   bool moving{false};
   float rock_s{0}; ///< hand-held: rocks one step forward and back, each this long; 0 = no
+  /// Blocked with compliance (tyre on a curb, a hand on the rim): the rim
+  /// turns torque / spring_nm_rad, a little behind the torque, and no further.
+  float spring_nm_rad{0};
+  /// Blocked, creeping forward at this many hall steps a second whatever the torque.
+  float creep_steps_s{0};
   float clock{0};
   void step(float torque, float dt) {
     clock += dt;
+    if (spring_nm_rad > 0) {
+      const float th_eq = torque / spring_nm_rad;
+      th += (th_eq - th) * std::min(1.0f, dt / 0.02f); // 20 ms lag
+      w = 0;
+      return;
+    }
+    if (creep_steps_s > 0) {
+      th = creep_steps_s * clock * kStepRad;
+      w = creep_steps_s * kStepRad;
+      return;
+    }
     if (!moving) {
       if (std::fabs(torque) > Ts) {
         moving = true;
@@ -367,6 +467,7 @@ struct Result {
   float t_trip{-1};     ///< stall guard
   int stuck_events{0}, breakaways{0}, released{0};
   float max_integ_stuck{0}; ///< largest |integrator| while the detector said stuck
+  float max_integ{0};       ///< largest |integrator|
   float max_iq{0};
   float min_amps{1e9f};
   float heat_max_frac{0};                                       ///< of the I^2t budget
@@ -477,11 +578,12 @@ Result run(const Params &p, int stall_ticks, Plant pl, CmdFn cmd, float t_end, f
       h_integ = det.integrate(p, h_integ, kKi, serr, amps, kDt);
       if (det.stuck())
         r.max_integ_stuck = std::max(r.max_integ_stuck, std::fabs(h_integ));
+      r.max_integ = std::max(r.max_integ, std::fabs(h_integ));
       iqref = std::clamp(kKp * serr + h_integ, -amps, amps);
       const float want = iqref;
       iqref = foc::slew_rising(want, h_iq, kSlewAPerS * kDt);
       if (iqref != want && (want > iqref ? h_integ > integ_prev : h_integ < integ_prev))
-        h_integ = integ_prev;
+        h_integ = det.restore(p, integ_prev, amps);
       h_iq = iqref;
       const bool wants_motion = std::fabs(h_set) > kStallMinSet;
       if (guard.update(wants_motion, std::fabs(h_integ), det.integ_clamp(p, amps), 0.8f, st,
@@ -714,6 +816,55 @@ static void test_simulation() {
     }
   }
 
+  // 4b. Review A: a blocked wheel with compliance steps with the current,
+  //     +1/-1 or +2/-2, forever. With a breakaway on the first step it was bled
+  //     every bounce and the guard's window kept resetting; with
+  //     kStuckBreakSteps it stays stuck and the guard trips.
+  {
+    Params one = kOn;
+    one.break_steps = 1;
+    // Steps at 30 A: a bounce of +-1 (1.05-1.9) or +-2 (2.05-2.9); just over
+    // a whole number puts the step boundary between the bled and the full current.
+    for (float steps_at_30a : {1.05f, 1.1f, 1.2f, 1.35f, 1.5f, 1.9f, 2.05f, 2.1f, 2.2f, 2.5f}) {
+      Plant spring;
+      spring.Ts = 1e9f;
+      spring.spring_nm_rad = motor::kKt * motor::kMaxAmps / (steps_at_30a * kStepRad);
+      const Result b = run(kOff, kStallTicksOff, spring, cmd_steady, 20.0f, kRampMib);
+      const Result a1 = run(one, motor::kStallTicks, spring, cmd_steady, 20.0f, kRampMib);
+      const Result a = run(kOn, motor::kStallTicks, spring, cmd_steady, 20.0f, kRampMib);
+      std::printf("  blocked wheel, spring %.2f steps at 30 A (bounces +-%d): stall trip before "
+                  "%.2f s; break on 1 step %.2f s (%d stuck, %d breakaways); break on %d steps "
+                  "%.2f s (%d stuck, %d breakaways), heat max %.0f %%\n",
+                  (double)steps_at_30a, (int)steps_at_30a, (double)b.t_trip, (double)a1.t_trip,
+                  a1.stuck_events, a1.breakaways, motor::kStuckBreakSteps, (double)a.t_trip,
+                  a.stuck_events, a.breakaways, (double)(100 * a.heat_max_frac));
+      CHECK(b.t_trip > 0);
+      CHECK(a.t_trip > 0 && a.t_trip < 6.0f);
+      CHECK(a.breakaways == 0);
+      CHECK(a.t_trip <= a1.t_trip);
+    }
+  }
+
+  // 4c. Blocked, but creeping forward slower than a step a second: no limit
+  //     cycle is needed for it to trip or not; it must stay bounded.
+  {
+    for (float rate : {0.2f, 0.5f, 0.9f, 1.5f}) {
+      Plant creep;
+      creep.creep_steps_s = rate;
+      const Result b = run(kOff, kStallTicksOff, creep, cmd_steady, 20.0f, kRampMib);
+      const Result a = run(kOn, motor::kStallTicks, creep, cmd_steady, 20.0f, kRampMib);
+      std::printf("  creeping %.1f steps/s: trip before %.2f s, after %.2f s; after: %d stuck, "
+                  "%d breakaways, integrator max %.1f A (%.1f while stuck), iq max %.1f A, "
+                  "heat max %.0f %%, ceiling min %.1f A\n",
+                  (double)rate, (double)b.t_trip, (double)a.t_trip, a.stuck_events, a.breakaways,
+                  (double)a.max_integ, (double)a.max_integ_stuck, (double)a.max_iq,
+                  (double)(100 * a.heat_max_frac), (double)a.min_amps);
+      CHECK(a.max_integ_stuck <= motor::kStuckIntegAmps + 1e-3f);
+      CHECK(a.max_integ <= b.max_integ + 1e-3f);
+      CHECK(a.max_iq <= motor::kMaxAmps + 1e-3f);
+    }
+  }
+
   // 5. Re-sticking right after breakaway (kinetic friction almost the static).
   {
     Plant sticky;
@@ -779,6 +930,13 @@ static void test_simulation() {
     std::printf("  sensitivity, twist plants (hold %.0f rpm, no step %.2f s):\n",
                 (double)motor::kStuckHoldRpm, (double)motor::kStuckNoStepS);
     sweep("before D58", kOff, kStallTicksOff);
+    for (int bs : {1, 2, 3, 4}) {
+      Params p = kOn;
+      p.break_steps = bs;
+      char name[40];
+      std::snprintf(name, sizeof(name), "this PR, break %d step%s", bs, bs > 1 ? "s" : "");
+      sweep(name, p, motor::kStallTicks);
+    }
     for (float ramp : {10.0f, 15.0f, 20.0f}) {
       for (float keep : {0.7f, 0.85f, 1.0f}) {
         Params p = kOn;

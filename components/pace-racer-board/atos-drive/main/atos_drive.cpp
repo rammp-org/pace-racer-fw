@@ -581,7 +581,10 @@ static constexpr stuck::Params kStuck{.no_step_s = motor::kStuckNoStepS,
                                       .hold_rpm = motor::kStuckHoldRpm,
                                       .ramp_a_s = motor::kStuckRampApS,
                                       .integ_amps = motor::kStuckIntegAmps,
-                                      .keep = motor::kBreakawayKeep};
+                                      .keep = motor::kBreakawayKeep,
+                                      .break_steps = motor::kStuckBreakSteps};
+static_assert(motor::kStuckNoStepS == 0.0f || motor::kStuckBreakSteps > stuck::kStallNoMotionSteps,
+              "a breakaway must need more net steps than the stall guard calls no motion");
 static_assert(motor::kStuckMinTargetRpm == kStallMinSetRpm,
               "\"motion wanted\" must mean the same to the stuck detector and the stall guard");
 static_assert(motor::kStuckHoldRpm == 0.0f || motor::kStuckHoldRpm > kStallMinSetRpm,
@@ -1088,7 +1091,7 @@ IRAM_ATTR void foc_task_fn(void *) {
         iqref = foc::slew_rising(want, h_iq, slew * 1000.0f * dt);
         if (sub != HALL_TORQUE && iqref != want &&
             (want > iqref ? h_integ > integ_prev : h_integ < integ_prev))
-          h_integ = integ_prev;
+          h_integ = g_stuck.restore(kStuck, integ_prev, amps);
         h_iq = iqref;
       }
       // Frame continuity for STOPPING (trip/'stop'/thermal all exit through it).
