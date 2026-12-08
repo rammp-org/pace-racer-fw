@@ -65,6 +65,7 @@ struct AxisConfig {
   bool assigned() const { return axis_id != rammp::AxisId::UNASSIGNED; }
   bool enc_calibrated() const { return !std::isnan(enc_ofs_rad); }
   bool hall_calibrated() const {
+    // cppcheck-suppress useStlAlgorithm ; source as flashed
     for (float d : hall_deg)
       if (std::isnan(d))
         return false;
@@ -78,6 +79,7 @@ struct AxisConfig {
 
 /// True if `id` is a row of RAMMP_AXIS_TABLE.
 inline bool valid_axis(uint8_t id) {
+  // cppcheck-suppress useStlAlgorithm ; source as flashed
   for (const auto &a : rammp::kAxes)
     if (static_cast<uint8_t>(a.id) == id)
       return true;

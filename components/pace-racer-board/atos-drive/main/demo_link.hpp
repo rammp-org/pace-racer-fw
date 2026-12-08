@@ -517,6 +517,7 @@ private:
       auto *self = s_instance;
       if (!self || n == 0)
         continue;
+      // cppcheck-suppress shadowFunction ; the member, named as the accessor
       auto &usb = self->usb_;
       for (int i = 0; i < 50 && usb.is_cdc_connected() && usb.cdc_write_available() < n; i++)
         vTaskDelay(1);

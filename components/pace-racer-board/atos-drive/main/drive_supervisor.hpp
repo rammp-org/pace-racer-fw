@@ -26,6 +26,14 @@
 //   - HOLDING for kSoftFaultReportMs: MotorState says FAULT(WATCHDOG), so the
 //     MIB stops the other wheel; internally still the recoverable hold.
 //
+// Stall (D58). FAULT(STALL) is entered, reported and unloaded exactly as
+// before (the FOC side has already stopped and coasted). It then clears itself
+// to DISARMED once the newest command, fresh, has asked for no motion
+// (DISARMED, ESTOP, SAFE_STOP, COAST, HOLD or a zero VELOCITY) continuously
+// for kStallAutoClearMs. The kStallLatchCount-th stall inside
+// kStallLatchWindowMs latches as before: a new clear_fault_req_id only. A
+// clear id clears either kind. Every other fault is unchanged.
+//
 // The supervisor never touches the FOC globals. It drives them through Hooks
 // the app provides, and reads the plant through Hooks::measure. That keeps the
 // contract testable against a fake plant and keeps every mapping (N.m -> A,
@@ -65,6 +73,7 @@
 
 #include "motor_params.hpp"
 #include "rtps_interface.hpp"
+#include "stuck_wheel.hpp"
 
 namespace supervisor {
 
@@ -86,7 +95,7 @@ struct Measured {
   bool overrun{false};     ///< sampler persistently late, disabled itself
   bool drv_fault{false};   ///< DRV8353 reported a fault (drv_status has the bits)
   bool hall_fault{false};  ///< hall inputs illegal while driving (FOC side already stopped)
-  bool stall{false};       ///< no motion at the torque cap for 0.5 s (FOC side already stopped)
+  bool stall{false};       ///< no motion pushing hard for kStallTicks (FOC side already stopped)
   /// Outer-loop tune in force, the loop's units (reported back in SI).
   float speed_kp_rpm{0};   ///< A per rpm
   float speed_ki_rpm{0};   ///< A per rpm-second
@@ -206,6 +215,12 @@ public:
     return s;
   }
 
+  /// Stall faults since boot: entered, cleared by themselves, latched (D58).
+  stuck::SupCounts stall_counts() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return stall_counts_;
+  }
+
   /// In a soft command timeout (D55): stopping or holding, not latched.
   bool soft_timeout() const {
     std::lock_guard<std::mutex> lk(mutex_);
@@ -244,7 +259,7 @@ public:
     else if (m.hall_fault)
       enter_fault_locked(FaultCode::HALL, false);
     else if (m.stall)
-      enter_fault_locked(FaultCode::STALL, false);
+      enter_stall_locked();
     else if (m.drv_fault)
       enter_fault_locked((m.drv_status & 0x0200u) ? FaultCode::VDS_OCP : FaultCode::DRV_FAULT,
                          false);
@@ -254,6 +269,18 @@ public:
     if (have_cmd_ && cmd_.clear_fault_req_id != clear_ack_) {
       clear_ack_ = cmd_.clear_fault_req_id;
       if (state_.state == BoardState::FAULT || soft_report_fault_) {
+        fault_ = FaultCode::NONE;
+        set_state_locked(BoardState::DISARMED);
+        go_idle_coast_locked();
+      }
+    }
+
+    // 2a. A self-clearing stall (D58): the master has disarmed the wheel,
+    //     fresh, for kStallAutoClearMs -> DISARMED, as a clear would.
+    if (state_.state == BoardState::FAULT && fault_ == FaultCode::STALL && stall_soft_) {
+      const bool fresh = have_cmd_ && cmd_age_ms_locked() < motor::kWatchdogMs;
+      if (stall_latch_.tick(stall_policy(), fresh && stop_command_locked(), esp_timer_get_time())) {
+        stall_counts_.auto_clears++;
         fault_ = FaultCode::NONE;
         set_state_locked(BoardState::DISARMED);
         go_idle_coast_locked();
@@ -544,6 +571,35 @@ private:
     soft_report_fault_ = false;
   }
 
+  static constexpr stuck::ClearPolicy stall_policy() {
+    return {motor::kStallAutoClearMs, motor::kStallLatchCount, motor::kStallLatchWindowMs};
+  }
+
+  /// The stall guard fired (FOC side already unloading). FAULT(STALL) coasting
+  /// as before; whether it may clear itself is decided here (D58).
+  void enter_stall_locked() {
+    if (state_.state == rammp::BoardState::FAULT)
+      return; // first fault wins
+    stall_counts_.faults++;
+    const bool latch = stall_latch_.on_trip(stall_policy(), esp_timer_get_time());
+    if (latch)
+      stall_counts_.latched++;
+    enter_fault_locked(rammp::FaultCode::STALL, /*holding=*/false);
+    stall_soft_ = !latch;
+  }
+
+  /// The master has disarmed the wheel (D58): a DISARMED or ESTOP request.
+  /// An ARMED stop (COAST, HOLD, zero velocity) and SAFE_STOP do not count: the
+  /// MIB keeps a wheel ARMED at rest in AUTONOMOUS, SHARED and PUSH_ASSIST and
+  /// only stops the planner on a fault there, so a clear on an ARMED stop
+  /// would re-arm the wheel and let the next setpoint drive the chair with no
+  /// operator action. In DRIVE_ENABLED the MIB goes to IDLE once at rest and
+  /// sends DISARMED, so the operator must enable the drive again.
+  bool stop_command_locked() const {
+    return cmd_.requested_state == rammp::RequestedState::DISARMED ||
+           cmd_.requested_state == rammp::RequestedState::ESTOP;
+  }
+
   /// The hard timeout or flapping, with the wheel held: FAULT(WATCHDOG) as the
   /// 200 ms watchdog latched before D55 (holding, cleared by a new id).
   void latch_watchdog_locked() {
@@ -553,6 +609,7 @@ private:
 
   void set_state_locked(rammp::BoardState s) {
     state_.state = s;
+    stall_soft_ = false; // any state change ends a self-clearing stall (re-set after a stall)
     // DISARMED (a master's request) or any fault ends a soft timeout.
     if (s == rammp::BoardState::DISARMED || s == rammp::BoardState::FAULT)
       end_soft_locked(/*recovered=*/false);
@@ -726,6 +783,10 @@ private:
   int64_t last_tick_us_{0};
   uint32_t gap_window_ms_{0};              ///< largest gap in the window being filled
   uint32_t gap_prev_window_ms_{0};         ///< and in the one before it
+  // Stall (D58).
+  bool stall_soft_{false}; ///< in FAULT(STALL) that clears itself after a stop
+  stuck::StallLatch stall_latch_;
+  stuck::SupCounts stall_counts_{};
   float heat_{0};                          ///< A^2*s above kContAmps^2 (D39)
   float peak_cap_amps_{motor::kMaxAmps};   ///< ceiling the budget allows now
   int64_t last_budget_us_{0};

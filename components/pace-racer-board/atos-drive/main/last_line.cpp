@@ -167,6 +167,7 @@ void give_up() {
   rtc_disarm();
 }
 
+// cppcheck-suppress funcArgNamesDifferent ; source as flashed
 void supervisor_tick(uint8_t board_state, bool ok) {
   static uint32_t ticks = 0; // supervisor task only
   const uint32_t now = now_ms();

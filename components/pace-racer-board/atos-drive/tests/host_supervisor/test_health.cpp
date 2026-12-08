@@ -93,6 +93,7 @@ static void test_health() {
   h.rec_on = true;
   h.rec_seq = h.rec_since_power_on = h.rec_incomplete = h.rec_last_incomplete_seq = big;
   h.rec_last_incomplete = "first_cmd_longer_than_any";
+  h.stuck_n = h.stuck_brk = h.stuck_trip = h.stuck_clr = h.stuck_latch = big;
   const std::string s = health::health_json(h);
   std::printf("  health worst case %zu B\n", s.size());
   CHECK(well_formed(s));
@@ -108,6 +109,9 @@ static void test_health() {
   // The flight recorder's summary (boot_record.hpp), its stage name cut to 10.
   CHECK(has(s, "\"rec\":{\"on\":1,"));
   CHECK(has(s, "\"last_incomplete\":\"first_cmd_\""));
+  // The stuck-wheel counters (D58), saturating at 65535 to keep the bound.
+  CHECK(has(s, "\"stuck\":{\"n\":65535,\"brk\":65535,\"trip\":65535,\"clr\":65535,"
+               "\"latch\":65535}"));
   // The soft command timeout's counters (D55), inside "cmd".
   for (const char *key :
        {"\"soft\":", "\"recovered\":", "\"hard\":", "\"soft_max_ms\":", "\"soft_now\":1}"})

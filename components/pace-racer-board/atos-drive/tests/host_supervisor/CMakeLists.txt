@@ -35,6 +35,18 @@ foreach(profile ninebot flatbot hub20)
   endif()
   add_test(NAME soft_timeout_${profile} COMMAND test_soft_timeout_${profile})
 
+  add_executable(test_stall_clear_${profile} test_stall_clear.cpp)
+  target_include_directories(test_stall_clear_${profile} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/stub ${MAIN}
+    ${RAMMP}/rammp_rtps_interface/include ${RAMMP}/rammp_rtps_messages/include
+    ${RAMMP}/rammp_rtps_actions/include ${RAMMP}/rammp_rtps_services/include)
+  if(profile STREQUAL "hub20")
+    target_compile_definitions(test_stall_clear_${profile} PRIVATE ATOS_MOTOR_HUB20)
+  elseif(profile STREQUAL "flatbot")
+    target_compile_definitions(test_stall_clear_${profile} PRIVATE ATOS_MOTOR_FLATBOT)
+  endif()
+  add_test(NAME stall_clear_${profile} COMMAND test_stall_clear_${profile})
+
   add_executable(test_trip_gate_${profile} test_trip_gate.cpp)
   target_include_directories(test_trip_gate_${profile} PRIVATE ${MAIN})
   if(profile STREQUAL "hub20")
@@ -44,6 +56,12 @@ foreach(profile ninebot flatbot hub20)
   endif()
   add_test(NAME trip_gate_${profile} COMMAND test_trip_gate_${profile})
 endforeach()
+
+# The stuck-wheel rules and the plant simulation (D58), on the hub20 constants.
+add_executable(test_stuck_wheel test_stuck_wheel.cpp)
+target_include_directories(test_stuck_wheel PRIVATE ${MAIN})
+target_compile_definitions(test_stuck_wheel PRIVATE ATOS_MOTOR_HUB20)
+add_test(NAME stuck_wheel COMMAND test_stuck_wheel)
 
 add_executable(test_rest_hold test_rest_hold.cpp)
 target_include_directories(test_rest_hold PRIVATE ${MAIN})

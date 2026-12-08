@@ -278,6 +278,113 @@ inline constexpr uint32_t kSoftFlapWindowMs = 60000;
 // recovery stream.
 inline constexpr uint32_t kSoftFaultReportMs = 1000;
 
+// Stuck wheel (D58, stuck_wheel.hpp): hall feedback, speed sub-mode only. Each
+// constant's off value (in the comment, and what every other profile uses)
+// restores the behaviour before D58 exactly. hub20 values as driven on the
+// chair on 2026-12-08 (a handful of twists on one floor, not a tuning study).
+#if defined(ATOS_MOTOR_HUB20)
+// Stuck = target and setpoint above kStuckMinTargetRpm for kStuckNoStepS and
+// no hall step for kStuckNoStepS. Off: 0 (never stuck: every other stuck
+// constant is then inert). At the hold speed a hub wheel steps every 33 ms
+// (120 steps a turn), 6 step periods in 0.20 s; any wheel turning faster than
+// 2.5 rpm steps inside it (static_assert below). 0.20 s since the chair data
+// of 2026-12-08 (0.30 s first): turns started too slowly. A wheel starting
+// from rest needs time to cover its first 3 deg step: in the plant model
+// (test_stuck_wheel.cpp) up to 0.18 s after the setpoint passed 10 rpm on a
+// nearly frictionless wheel and up to 0.29 s with static friction up to
+// 14 N.m, so at 0.20 s 61 of the model's 540 normal starts enter the stuck
+// state (none at 0.30 s); they then reach 90 % of the command 0.12 s sooner
+// to 0.23 s later than before, peak at most 0.09 rad/s higher. The threshold
+// is the stall guard's own kStallMinSetRpm, so "wanted" means the same to both.
+inline constexpr float kStuckNoStepS = 0.20f;
+inline constexpr float kStuckMinTargetRpm = 10.0f;
+// Setpoint while stuck, rpm. Off: 0 (h_set keeps ramping to the command).
+// Above kStallMinSetRpm (10) so the stall guard still sees motion wanted.
+inline constexpr float kStuckHoldRpm = 15.0f;
+// Integrator ramp while stuck, A/s. Off: 0 (it integrates Ki x error). From 0
+// it reaches kStuckIntegAmps (20 A) in 0.8 s; 25 A/s since the chair data of
+// 2026-12-08 (10 A/s first: 1.7 s to the 17 A the left wheel needed). Before D58, with Ki 0.6
+// A/rpm-s (hall_gains_for_axis, both wheels), a stuck wheel's integrator grew at 0.6 x error: 9 A/s
+// at a 15 rpm error (20 A at 2.2 s, the 30 A clamp at 3.3 s), 6.3 to 10.6 A/s at the 1.1 to 1.85
+// rad/s twist commands of 2026-12-07 (30 A at 2.8 to 4.8 s), and the 30 A clamp in 0.9 s once the
+// error ramps to the 120 rpm error clamp on a large command.
+inline constexpr float kStuckRampApS = 25.0f;
+// Integrator clamp while stuck, A (min with the ceiling in force, so never
+// above it). Off: 0 (the ceiling, as for a moving wheel). 25 A (image c)
+// from the chair data with the 20 A clamp (2026-12-08, 6095f5f): the clamp
+// bound on the left wheel, breakaways at integrator 19.6 A / iq 26.9 A
+// (cmd 15.3 rpm) and 20.0 A / 25.0 A (cmd 11.3 rpm); the others needed
+// 11.6 to 12.8 A / 20.6 to 20.7 A. While stuck, iq is Kp x (hold error) +
+// this clamp. The plant model puts the twist overshoot at 25 A back above the
+// level before D58 (0.35 rad/s mean against 0.31; 0.34 past the largest
+// command against 0.24; 22.5 A is the largest that stays under both), but
+// the chair's measured need of 25 to 27 A outranks the model's friction
+// guesses. A stall trip with the integrator at this clamp (PACE?stuck "trip")
+// says it is still too low. I^2t: the integrator alone at 25 A for the 3 s
+// stall window uses (25^2 - 15^2) x 3 = 1200 A^2s, 89 % of the 1350 A^2s
+// budget, so the ceiling starts to fold inside the window (2.5 s); in
+// practice iq is at the 30 A ceiling while stuck, which starts the fold at
+// 1.5 s at any clamp. The stuck clamp folds with the ceiling (min(ceiling,
+// 25 A)) and the guard judges "pushing" against it, so it still trips (model:
+// held wheel 4.1 s, ceiling down to 15.9 A).
+inline constexpr float kStuckIntegAmps = 25.0f;
+// Integrator kept at a breakaway (and when the command drops or reverses while
+// stuck), once. Off: 1.
+inline constexpr float kBreakawayKeep = 0.7f;
+// Net hall steps past where the wheel stuck, in the commanded direction, that
+// count as a breakaway. Above the stall guard's 2-step "no motion" tolerance,
+// so a blocked wheel with compliance (tyre on a curb, a hand on the rim) that
+// steps +-1 or +-2 as the current rises and falls stays stuck, and the guard's
+// window is never broken by a bleed. Off: 1 (the first step).
+inline constexpr int kStuckBreakSteps = 3;
+// Overshoot limiter (D58b, stuck::overshoot_cap), hall speed sub-mode: driving
+// torque is untouched up to h_set + this band and falls to zero at h_set +
+// 2 x band; torque against motion is never touched. Off: 0. 4 rpm: the 2 Hz
+// hall PLL's ripple at a steady 5 to 20 rpm is at most 1.7 rpm peak to peak
+// in the model, with a 15 % hall placement error on each boundary (under
+// 1 rpm at 10 to 20 rpm), and it overshoots a 0 -> 15 rpm step by 0.8 rpm,
+// so a wheel tracking its setpoint stays inside the first band. Off (0) on
+// hub20 since image c: it did not help in the model. In the model
+// it trims the peak of 131 of 540 normal starts (never raises one) and does
+// not reduce the breakaway lurch: the 2 Hz estimate lags the wheel by about
+// 0.1 s, longer than the lurch takes to build.
+inline constexpr float kOvershootBandRpm = 0.0f;
+// Stall guard window, FOC ticks at 20 kHz. Off: 40000 (2 s).
+inline constexpr int kStallTicks = 60000;
+// A STALL fault clears itself to DISARMED once the master has disarmed the
+// wheel (a DISARMED or ESTOP request) for this long, fresh. An ARMED stop
+// does not count: the MIB keeps the wheels ARMED at rest in its autonomy
+// states, and a clear there would re-arm the wheel with no operator action.
+// Off: 0 (latched until a CLEAR_FAULT, as before).
+inline constexpr uint32_t kStallAutoClearMs = 1000;
+// The kStallLatchCount-th stall inside kStallLatchWindowMs latches for real.
+// Off: 1 (every stall latches; same as kStallAutoClearMs 0).
+inline constexpr uint32_t kStallLatchCount = 3;
+inline constexpr uint32_t kStallLatchWindowMs = 60000;
+#else
+inline constexpr float kStuckNoStepS = 0.0f;
+inline constexpr float kStuckMinTargetRpm = 10.0f;
+inline constexpr float kStuckHoldRpm = 0.0f;
+inline constexpr float kStuckRampApS = 0.0f;
+inline constexpr float kStuckIntegAmps = 0.0f;
+inline constexpr float kBreakawayKeep = 1.0f;
+inline constexpr int kStuckBreakSteps = 1;
+inline constexpr float kOvershootBandRpm = 0.0f;
+inline constexpr int kStallTicks = 40000;
+inline constexpr uint32_t kStallAutoClearMs = 0;
+inline constexpr uint32_t kStallLatchCount = 1;
+inline constexpr uint32_t kStallLatchWindowMs = 60000;
+#endif
+// A wheel turning at the hold speed steps at least 3 times inside kStuckNoStepS
+// (hub20: 15 rpm x 120 steps a turn = 30 steps/s, 33 ms each, against 200 ms).
+static_assert(kStuckNoStepS == 0.0f || kStuckHoldRpm == 0.0f ||
+                  kStuckNoStepS >= 3.0f * 60.0f / (kStuckHoldRpm * 6.0f * (float)kPolePairs),
+              "kStuckNoStepS must cover several hall steps at the hold speed");
+static_assert(kStuckHoldRpm == 0.0f || kStuckHoldRpm > kStuckMinTargetRpm,
+              "the hold speed must stay above the stall guard's kStallMinSetRpm");
+static_assert(kStuckBreakSteps >= 1, "a breakaway needs at least one step");
+static_assert(kStallLatchCount >= 1 && kStallLatchCount <= 8, "stuck::kMaxLatchCount");
+
 // MotorTuning bounds (D37). The wire carries SI (A per rad/s, A per rad, Hz);
 // the loop runs in A/rpm. Anything a MotorTuning asks for is clamped into
 // these, so a typo on the MIB cannot make the speed loop unstable or the
@@ -289,7 +396,8 @@ inline constexpr float kTuneKiMinRpm = 0.0f, kTuneKiMaxRpm = 4.0f;   // A/rpm-s
 inline constexpr float kTunePllMinHz = 0.5f, kTunePllMaxHz = 50.0f;
 
 // Firmware version reported in MotorState (major<<24 | minor<<16 | patch).
-inline constexpr uint32_t kFwVersion = (0u << 24) | (4u << 16) | 25u;
+// cppcheck-suppress badBitmaskCheck ; major 0 spelled out on purpose
+inline constexpr uint32_t kFwVersion = (0u << 24) | (4u << 16) | 26u;
 
 // Conversions.
 inline constexpr float kPi = 3.14159265358979f;

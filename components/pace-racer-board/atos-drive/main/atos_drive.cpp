@@ -89,6 +89,7 @@
 #include "last_line.hpp"
 #include "motor_params.hpp"
 #include "rest_hold.hpp"
+#include "stuck_wheel.hpp"
 
 #include "demo_link.hpp" // native USB: telemetry, console, OTA, reset, core dump
 #include "eth_link.hpp"  // the same service stream over TCP: OTA, console, reset
@@ -566,12 +567,70 @@ inline float shaft_rpm() {
 std::atomic<uint16_t> g_drv_status{0};    // last DRV8353 fault poll, raw
 std::atomic<bool> g_ev_soft_trip{false};  // guard events for the supervisor, edge-triggered
 std::atomic<bool> g_ev_hall_fault{false}; // hall inputs illegal while driving on them
-std::atomic<bool> g_ev_stall{false};      // no motion near the torque cap for 2 s
-// Detector budgets, FOC ticks at 20 kHz.
+std::atomic<bool> g_ev_stall{false};      // no motion near the integrator clamp for kStallTicks
+// Detector budgets, FOC ticks at 20 kHz. The stall window is motor::kStallTicks
+// (hub20 3 s since D58, other profiles 2 s).
 static constexpr int kHallIllegalTicks = 1000; // 50 ms of 000/111
-static constexpr int kStallTicks = 40000;      // 2 s near the cap with no motion
-static constexpr float kStallIntegFrac = 0.8f; // "near the cap": speed integrator past this share of it
+static constexpr float kStallIntegFrac = 0.8f; // "near the cap": share of the integrator clamp
 static constexpr float kStallMinSetRpm = 10.0f; // below this a stopped rotor is the plan
+// Stuck wheel (D58, stuck_wheel.hpp; constants and their off values in
+// motor_params.hpp). The detector is the FOC task's alone; the evidence lives
+// in RTC memory (every reset but a power-on keeps it) and is read by PACE?stuck.
+static constexpr stuck::Params kStuck{.no_step_s = motor::kStuckNoStepS,
+                                      .min_target_rpm = motor::kStuckMinTargetRpm,
+                                      .hold_rpm = motor::kStuckHoldRpm,
+                                      .ramp_a_s = motor::kStuckRampApS,
+                                      .integ_amps = motor::kStuckIntegAmps,
+                                      .keep = motor::kBreakawayKeep,
+                                      .break_steps = motor::kStuckBreakSteps,
+                                      .overshoot_band_rpm = motor::kOvershootBandRpm};
+static_assert(motor::kStuckNoStepS == 0.0f || motor::kStuckBreakSteps > stuck::kStallNoMotionSteps,
+              "a breakaway must need more net steps than the stall guard calls no motion");
+// The stall guard counts a wheel as asked to move when |h_set| > kStallMinSetRpm
+// (also the rest hold's pull-back cap, so a rest hold, target 0, never counts)
+// or when the stuck detector says stuck. Stuck needs a target and setpoint over
+// kStuckMinTargetRpm, so a wheel stuck under a 5 to 10 rpm command is still
+// guarded, and a rest hold (target 0) is never stuck. The detector's threshold
+// may therefore sit at or below the guard's, not above it: a wheel the guard
+// calls "asked to move" must also be one the detector can call stuck.
+static_assert(motor::kStuckMinTargetRpm <= kStallMinSetRpm,
+              "the stuck detector must cover every setpoint the stall guard calls motion");
+static_assert(motor::kStuckHoldRpm == 0.0f || motor::kStuckHoldRpm > kStallMinSetRpm,
+              "a held setpoint must still count as motion wanted for the stall guard");
+stuck::Detector g_stuck;
+RTC_NOINIT_ATTR stuck::Evidence s_stuck_ev;
+std::atomic<uint32_t> g_stuck_boot{0}; // boot number since power-on, stamped on each snapshot
+std::atomic<bool> g_stuck_now{false};  // the detector's state, for PACE?stuck
+/// Evidence of a stuck-wheel event (FOC task): a stuck episode begun, a
+/// breakaway, a release, or a stall trip. Once per event, so it stays out of
+/// IRAM (noinline, flash .text); the per-tick decisions are inlined in the loop.
+enum class StuckNote : uint8_t { STUCK, BREAKAWAY, RELEASED, STALL };
+__attribute__((noinline)) void stuck_note(StuckNote what, float cmd_rpm, float set_rpm,
+                                          float integ_a, float iq_a, float amps, float stuck_s,
+                                          int steps) {
+  if (what == StuckNote::STUCK) {
+    s_stuck_ev.count(&stuck::Counts::stuck);
+    return;
+  }
+  if (what == StuckNote::RELEASED) {
+    s_stuck_ev.count(&stuck::Counts::released);
+    return;
+  }
+  stuck::Snap s;
+  s.boot = g_stuck_boot.load(std::memory_order_relaxed);
+  s.t_ms = (uint32_t)(esp_timer_get_time() / 1000);
+  s.cmd_rpm = cmd_rpm;
+  s.set_rpm = set_rpm;
+  s.integ_a = integ_a;
+  s.iq_a = iq_a;
+  s.amps = amps;
+  s.stuck_ms = (uint32_t)(stuck_s * 1000.0f);
+  s.steps = steps;
+  if (what == StuckNote::BREAKAWAY)
+    s_stuck_ev.breakaway(s);
+  else
+    s_stuck_ev.stall(s);
+}
 // Speed-loop rest hold (rest_hold.hpp, D43): anchor once no hall step has come
 // for this long, and pull back this many rpm per step beyond the deadband.
 static constexpr float kRestSettleS = 0.25f;
@@ -690,7 +749,9 @@ IRAM_ATTR void foc_task_fn(void *) {
     static bool stop_requested = false;
     static float h_set = 0.0f, h_integ = 0.0f, h_time = 0.0f; // HALL-mode speed loop
     static float h_iq = 0.0f; // last HALL iq reference, the slew limit's state
+    // cppcheck-suppress variableScope ; static: the rest hold's state across FOC ticks
     static bool h_rest = false, h_rest_slipped = false; // speed-loop rest hold (see HALL_SPEED)
+    // cppcheck-suppress variableScope ; static: the rest hold's state across FOC ticks
     static int h_rest_steps = 0;
     const int mode = g_mode.load(std::memory_order_relaxed);
 
@@ -751,6 +812,7 @@ IRAM_ATTR void foc_task_fn(void *) {
       h_integ = 0.0f;
       h_time = 0.0f;
       h_rest = false;
+      g_stuck.reset();
       h_iq = 0.0f; // the current PI restarts from 0 V below, so the slew starts at 0 A
       pi_d.reset();
       pi_q.reset();
@@ -898,6 +960,9 @@ IRAM_ATTR void foc_task_fn(void *) {
       const int sub = g_hall_sub.load(std::memory_order_relaxed);
       if (sub != HALL_SPEED)
         h_rest = false;
+      // The stuck detector (D58) runs on halls in the speed sub-mode only.
+      if (sub != HALL_SPEED || esrc)
+        g_stuck.reset();
       float integ_prev = h_integ; // before this tick's integration, for the slew's anti-windup
       if (sub == HALL_TORQUE) {
         iqref = std::clamp(g_hall_iq.load(std::memory_order_relaxed), -amps, amps);
@@ -937,8 +1002,29 @@ IRAM_ATTR void foc_task_fn(void *) {
           mstate = 'P';
         } else {
           target = g_hall_rpm.load(std::memory_order_relaxed);
+          // Stuck wheel (D58). Stuck: the setpoint ramps to the hold speed,
+          // not the command. Breakaway: it ramps on from the hold (or the
+          // measured speed, if higher) and the integrator is bled once (also
+          // when the command drops or reverses while stuck). All inert with
+          // the off values.
+          if (!esrc) {
+            const int hsteps = g_hall_poller.steps();
+            const stuck::Event sev =
+                g_stuck.update(kStuck, target, h_set, hsteps, g_hall_poller.since_s(), dt);
+            if (sev == stuck::Event::STUCK) {
+              stuck_note(StuckNote::STUCK, 0, 0, 0, 0, 0, 0, 0);
+            } else if (sev == stuck::Event::BREAKAWAY) {
+              stuck_note(StuckNote::BREAKAWAY, target, h_set, h_integ, h_iq, amps,
+                         g_stuck.stuck_s(), g_stuck.progress(hsteps));
+              h_set = g_stuck.resume_rpm(target, rpm_meas, h_set);
+              h_integ *= kStuck.keep;
+            } else if (sev == stuck::Event::RELEASED) {
+              stuck_note(StuckNote::RELEASED, 0, 0, 0, 0, 0, 0, 0);
+              h_integ *= kStuck.keep;
+            }
+          }
           const float step = g_hall_ramp.load(std::memory_order_relaxed) * dt;
-          h_set += std::clamp(target - h_set, -step, step);
+          h_set += std::clamp(g_stuck.goal_rpm(kStuck, target) - h_set, -step, step);
           mstate = 'L';
           // Rest hold. A zero setpoint on a stopped wheel kept whatever current
           // the integrator held at the last hall edge (1-1.5 A at rest on the
@@ -977,8 +1063,11 @@ IRAM_ATTR void foc_task_fn(void *) {
         const float serr = std::clamp(h_set - rpm_meas, -kHallErrClampRpm, kHallErrClampRpm);
         const float ki = g_spd_ki.load(std::memory_order_relaxed);
         // ki = 0 is "integrator off": hold it at 0, the torque-mode seed included.
+        // Stuck (D58): ramped toward a lower clamp instead (stuck_wheel.hpp);
+        // otherwise exactly clamp(h_integ + ki * serr * dt, -amps, amps).
         integ_prev = h_integ;
-        h_integ = ki > 0 ? std::clamp(h_integ + ki * serr * dt, -amps, amps) : 0.0f;
+        h_integ = g_stuck.integrate(kStuck, h_integ, ki, serr, amps, dt);
+        g_stuck_now.store(g_stuck.stuck(), std::memory_order_relaxed);
         iqref = std::clamp(g_spd_kp.load(std::memory_order_relaxed) * serr + h_integ, -amps, amps);
       }
       // Speed governor (see g_hall_vmax): torque in the direction of motion
@@ -999,6 +1088,12 @@ IRAM_ATTR void foc_task_fn(void *) {
           iqref = std::clamp(iqref, rev_cap, fwd_cap);
         }
       }
+      // Overshoot limiter (D58b): in the hall speed sub-mode, driving torque
+      // rolls off once the wheel runs kOvershootBandRpm past its own setpoint
+      // (zero at twice the band); torque against motion is untouched and it
+      // never brakes by itself (stuck_wheel.hpp overshoot_cap). Off: band 0.
+      if (sub == HALL_SPEED && !esrc)
+        iqref = stuck::overshoot_cap(iqref, h_set, rpm_meas, kStuck.overshoot_band_rpm);
       // iq slew (D40), last, so it covers every sub-mode and the governor's
       // brake: a rising |iq| grows at most g_iq_slew A/ms; anything toward
       // zero passes at once. Torque mode too: a slew is board protection, and
@@ -1012,7 +1107,7 @@ IRAM_ATTR void foc_task_fn(void *) {
         iqref = foc::slew_rising(want, h_iq, slew * 1000.0f * dt);
         if (sub != HALL_TORQUE && iqref != want &&
             (want > iqref ? h_integ > integ_prev : h_integ < integ_prev))
-          h_integ = integ_prev;
+          h_integ = g_stuck.restore(kStuck, integ_prev, amps);
         h_iq = iqref;
       }
       // Frame continuity for STOPPING (trip/'stop'/thermal all exit through it).
@@ -1024,42 +1119,43 @@ IRAM_ATTR void foc_task_fn(void *) {
       //   HALL:  an illegal input state (000/111) for 50 ms. A legal-but-wrong
       //          state from one bad line is caught by the stall guard instead.
       //   STALL: speed or position sub-mode asking for motion, the speed
-      //          integrator past kStallIntegFrac of the cap (pushing hard, and smooth
-      //          unlike iq, which chatters 6..10 A at a stalled sector edge),
-      //          and no net hall progress over 2 s (a hand-held wheel
-      //          bounces +/-1 step). A blocked wheel, or halls that stopped
-      //          reporting. Torque sub-mode is exempt: pushing on a wall at a
-      //          commanded torque is legitimate.
-      static int hall_illegal_ticks = 0, stall_ticks = 0, stall_ref_steps = 0;
+      //          integrator past kStallIntegFrac of its clamp in force (pushing
+      //          hard, and smooth unlike iq, which chatters 6..10 A at a stalled
+      //          sector edge), and no net hall progress over motor::kStallTicks
+      //          (a hand-held wheel bounces +/-1 step). A blocked wheel, or halls
+      //          that stopped reporting. Torque sub-mode is exempt: pushing on a
+      //          wall at a commanded torque is legitimate. The clamp in force is
+      //          the stuck clamp while stuck (D58), else amps: judged against
+      //          amps, a stuck wheel's integrator could never reach 0.8 x 30 A.
+      static int hall_illegal_ticks = 0;
+      static stuck::StallGuard stall_guard;
       if (!esrc) {
         const uint8_t hs = g_hall_poller.raw_state();
         hall_illegal_ticks = (hs == 0 || hs == 7) ? hall_illegal_ticks + 1 : 0;
         const int steps_now = g_hall_poller.steps();
-        const bool wants_motion = sub != HALL_TORQUE && std::fabs(h_set) > kStallMinSetRpm;
-        const bool pushing = amps > 0.0f && std::fabs(h_integ) >= kStallIntegFrac * amps;
-        bool stalled = false;
-        if (wants_motion && pushing) {
-          if (stall_ticks == 0)
-            stall_ref_steps = steps_now;
-          if (++stall_ticks >= kStallTicks) {
-            stalled = std::abs(steps_now - stall_ref_steps) <= 2;
-            stall_ticks = 0; // next window
-          }
-        } else {
-          stall_ticks = 0;
-        }
+        const bool wants_motion =
+            sub != HALL_TORQUE && (std::fabs(h_set) > kStallMinSetRpm || g_stuck.stuck());
+        const bool stalled =
+            stall_guard.update(wants_motion, std::fabs(h_integ), g_stuck.integ_clamp(kStuck, amps),
+                               kStallIntegFrac, steps_now, motor::kStallTicks);
         if (hall_illegal_ticks >= kHallIllegalTicks || stalled) {
-          if (hall_illegal_ticks >= kHallIllegalTicks)
+          if (hall_illegal_ticks >= kHallIllegalTicks) {
             g_ev_hall_fault.store(true);
-          else
+          } else {
+            stuck_note(StuckNote::STALL, g_hall_rpm.load(std::memory_order_relaxed), h_set, h_integ,
+                       h_iq, amps, g_stuck.stuck() ? g_stuck.stuck_s() : 0.0f,
+                       stall_guard.last_progress());
             g_ev_stall.store(true);
-          hall_illegal_ticks = stall_ticks = 0;
+          }
+          hall_illegal_ticks = 0;
+          stall_guard.reset();
           g_hall_iq.store(0.0f);
           g_hall_rpm.store(0.0f);
           g_mode.store(STOPPING); // takes effect next tick, like a trip
         }
       } else {
-        hall_illegal_ticks = stall_ticks = 0;
+        hall_illegal_ticks = 0;
+        stall_guard.reset();
       }
     } else if (mode == RLV) {
       // R/L identification: the branch only counts down; the actual voltage
@@ -1562,6 +1658,15 @@ std::string health_report(std::string_view what) {
       h.hard_faults = cs.hard_faults;
       h.soft_max_ms = cs.soft_max_ms;
       h.soft_now = g_sup->soft_timeout();
+      const auto sc = g_sup->stall_counts();
+      h.stuck_clr = sc.auto_clears;
+      h.stuck_latch = sc.latched;
+    }
+    {
+      const auto ev = s_stuck_ev.read();
+      h.stuck_n = ev.counts.stuck;
+      h.stuck_brk = ev.counts.brk;
+      h.stuck_trip = ev.counts.trip;
     }
     h.watchdog_ms = motor::kWatchdogMs;
     h.rec_on = g_rec.on();
@@ -1600,6 +1705,19 @@ std::string health_report(std::string_view what) {
       page = (unsigned)(what[5] - '0');
     }
     return bootrec::boots_json(g_rec, health_identity(), page, rec_may_read());
+  }
+  if (what == "stuck") {
+    stuck::Report r;
+    r.id = health_identity();
+    r.params = kStuck;
+    r.clear = {motor::kStallAutoClearMs, motor::kStallLatchCount, motor::kStallLatchWindowMs};
+    r.stall_window_s = (float)motor::kStallTicks / 20000.0f;
+    r.boot = g_stuck_boot.load();
+    r.stuck_now = g_stuck_now.load(std::memory_order_relaxed);
+    r.ev = s_stuck_ev.read();
+    if (g_sup)
+      r.sup = g_sup->stall_counts();
+    return stuck::stuck_json(r);
   }
   if (what == "restart") {
     selfrst::Report r;
@@ -1688,6 +1806,9 @@ extern "C" void app_main(void) {
   // RTC watchdog, armed since the bootloader, re-armed for boot (D57).
   lastline::begin();
   note_boot();
+  // Stuck-wheel evidence (D58): kept across resets, not across a power-on.
+  s_stuck_ev.begin(esp_reset_reason() == ESP_RST_POWERON);
+  g_stuck_boot.store(s_boot_count.boots);
   // Flight recorder first, before anything that can hang (boot_record.hpp).
   rec_begin(logger);
   g_stream_quiet.store(motor::kQuietConsole);
@@ -3200,6 +3321,7 @@ extern "C" void app_main(void) {
       // isl <A/ms> — HALL-mode iq slew (D40), rising |iq| only. Up to the hard
       // ceiling; 0 = off only where the profile has none, so a console line
       // cannot take the chair's limit away (a reflash can).
+      // cppcheck-suppress knownConditionTrueFalse ; true on profiles without a slew, by design
       a = (a <= 0.0f && motor::kIqSlewAPerMs <= 0.0f) ? 0.0f
                                                        : std::clamp(a, 0.1f, motor::kMaxIqSlewAPerMs);
       g_iq_slew.store(a);
