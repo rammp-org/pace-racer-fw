@@ -43,12 +43,12 @@ ax.title(a, "Torque current", "Breakaway needs 28.8 A in this plant; what is lef
 a = axs[2]
 a.plot(t, col["before_integ_a"], color=c["before"], label="before D58")
 a.plot(t, col["after_integ_a"], color=c["after"], label="with D58")
-ax.ref_line(a, 25.0, "stuck clamp 25 A", status="warning")
+ax.ref_line(a, 20.0, "stuck clamp 20 A", status="warning")
 a.set_xlabel("Time from the command, s")
 a.set_ylabel("Speed-loop integrator, A")
 a.set_xlabel("Time from the command, s")
 ax.label_lines(a)
-ax.title(a, "Integrator", "Ramped at 25 A/s to 25 A while stuck, scaled by 0.7 at the breakaway (3 net hall steps)")
+ax.title(a, "Integrator", "Ramped at 25 A/s to 20 A while stuck, scaled by 0.7 at the breakaway (3 net hall steps)")
 
 fig.tight_layout()
 ax.save(fig, out)
