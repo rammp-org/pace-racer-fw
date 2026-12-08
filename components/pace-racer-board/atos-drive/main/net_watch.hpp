@@ -136,7 +136,7 @@ struct Input {
 
 class Watch {
 public:
-  // cppcheck-suppress [passedByValueCallback,passedByValue] ; a small struct, copied once
+  // cppcheck-suppress passedByValueCallback ; a small struct, copied once
   explicit Watch(Policy p = {})
       : p_(p) {}
 
