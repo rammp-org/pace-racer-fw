@@ -302,7 +302,7 @@ inline constexpr float kStuckMinTargetRpm = 10.0f;
 // Above kStallMinSetRpm (10) so the stall guard still sees motion wanted.
 inline constexpr float kStuckHoldRpm = 15.0f;
 // Integrator ramp while stuck, A/s. Off: 0 (it integrates Ki x error). From 0
-// it reaches kStuckIntegAmps (25 A) in 1.0 s; 25 A/s since the chair data of
+// it reaches kStuckIntegAmps (20 A) in 0.8 s; 25 A/s since the chair data of
 // 2026-12-08 (10 A/s first: 1.7 s to the 17 A the left wheel needed). Before D58, with Ki 0.6
 // A/rpm-s (hall_gains_for_axis, both wheels), a stuck wheel's integrator grew at 0.6 x error: 9 A/s
 // at a 15 rpm error (20 A at 2.2 s, the 30 A clamp at 3.3 s), 6.3 to 10.6 A/s at the 1.1 to 1.85
@@ -310,17 +310,20 @@ inline constexpr float kStuckHoldRpm = 15.0f;
 // error ramps to the 120 rpm error clamp on a large command.
 inline constexpr float kStuckRampApS = 25.0f;
 // Integrator clamp while stuck, A (min with the ceiling in force, so never
-// above it). Off: 0 (the ceiling, as for a moving wheel). 25 A since the chair
-// data of 2026-12-08 (20 A first; a left breakaway needed 17.2 A). I^2t: the
-// integrator alone at 25 A for the 3 s stall window uses (25^2 - 15^2) x 3 =
-// 1200 A^2s, 89 % of the 1350 A^2s budget, so the ceiling starts to fold
-// inside the window (at 2.5 s; at 20 A it was 525 A^2s, 39 %, no fold). In
-// practice iq is already at the 30 A ceiling while stuck (Kp x 15 rpm adds
-// 10.5 A), which starts the fold at 1.5 s at either clamp. The fold lowers the
-// stuck clamp with it (min(ceiling, 25 A)), and the guard judges "pushing"
-// against that clamp, so it stays armed and trips at the end of its window
-// (model: a held wheel trips at 4.1 s, ceiling down to 15.9 A).
-inline constexpr float kStuckIntegAmps = 25.0f;
+// above it). Off: 0 (the ceiling, as for a moving wheel). Kept at 20 A after
+// the chair data of 2026-12-08: 25 A was tried with the 25 A/s ramp and in the
+// plant model it brought the breakaway overshoot back to the level before D58
+// (0.35 rad/s mean, 0.34 past the largest command; 0.19 and 0.02 at 20 A,
+// same breakaway time). The chair's largest breakaway needed 17.2 A of
+// integrator, so the margin is thin: a stall trip with the integrator at this
+// clamp (PACE?stuck "trip") is the signal to raise it. I^2t: the integrator
+// alone at 20 A for the 3 s stall window uses (20^2 - 15^2) x 3 = 525 A^2s,
+// 39 % of the 1350 A^2s budget, no fold. In practice iq is at the 30 A
+// ceiling while stuck (Kp x 15 rpm adds 10.5 A), which starts the fold at
+// 1.5 s; the stuck clamp folds with the ceiling (min(ceiling, 20 A)) and the
+// guard judges "pushing" against it, so it still trips (model: held wheel
+// 3.9 s, ceiling down to 16.2 A).
+inline constexpr float kStuckIntegAmps = 20.0f;
 // Integrator kept at a breakaway (and when the command drops or reverses while
 // stuck), once. Off: 1.
 inline constexpr float kBreakawayKeep = 0.7f;

@@ -698,6 +698,7 @@ static void test_simulation() {
   std::printf("  twist 1.85 -> 1.35 rad/s at 2.0 s (15:36:29-like), %.1f s after the breakaway; "
               "before / after\n",
               (double)kWindowS);
+  float over_b = 0, over_a = 0;
   for (const auto &c : cases) {
     Plant pl;
     pl.J = c.J;
@@ -726,12 +727,19 @@ static void test_simulation() {
       }
     }
     CHECK(b.t_trip < 0 && a.t_trip < 0); // both break away, neither trips
-    // Overshoot against before D58 is a tuning result, printed above and in
-    // the sweep (8), not asserted: with the chair retune (25 A/s, 25 A) it is
-    // back near the level before D58 in exchange for a faster breakaway.
+    // No worse than before D58: per plant, past the largest command so far (a
+    // lurch past anything commanded); over the command of the moment, on the
+    // mean over the plants (asserted after the loop). Per plant that second
+    // measure also counts a wheel that broke away sooner and was still at
+    // speed when the command fell (Ts 30: 0.42 against 0.32 rad/s, its peak
+    // under the 1.85 rad/s command).
+    CHECK(a.over_max_rpm <= b.over_max_rpm + 0.5f);
+    over_b += b.overshoot_rpm;
+    over_a += a.overshoot_rpm;
     CHECK(a.max_integ_stuck <= motor::kStuckIntegAmps + 1e-3f);
     CHECK(a.max_iq <= motor::kMaxAmps + 1e-3f);
   }
+  CHECK(over_a <= over_b);
 
   // 2. Command falls under the threshold while stuck (15:45:53-like), and to 0.
   //    The nominal plant (reported; it may break away before the drop), and a
@@ -753,6 +761,7 @@ static void test_simulation() {
       if (ts == 50.0f) {
         CHECK(a.released == 1);
         CHECK(std::fabs(a.integ_probe) <= motor::kStuckIntegAmps);
+        CHECK(a.overshoot_rpm <= b.overshoot_rpm + 0.5f);
       }
     }
   }
@@ -982,7 +991,7 @@ static void test_simulation() {
       const char *name;
       float no_step, ramp, clamp, keep;
     };
-    for (const Alt &x : {Alt{"0.20 s, 25 A/s, 20 A", 0.20f, 25.0f, 20.0f, 0.7f},
+    for (const Alt &x : {Alt{"0.20 s, 25 A/s, 25 A", 0.20f, 25.0f, 25.0f, 0.7f},
                          Alt{"0.20 s, 15 A/s, 25 A", 0.20f, 15.0f, 25.0f, 0.7f},
                          Alt{"0.30 s, 25 A/s, 25 A", 0.30f, 25.0f, 25.0f, 0.7f},
                          Alt{"0.20 s, 25 A/s, 25 A, k.5", 0.20f, 25.0f, 25.0f, 0.5f}}) {
