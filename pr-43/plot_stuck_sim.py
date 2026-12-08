@@ -48,7 +48,7 @@ a.set_xlabel("Time from the command, s")
 a.set_ylabel("Speed-loop integrator, A")
 a.set_xlabel("Time from the command, s")
 ax.label_lines(a)
-ax.title(a, "Integrator", "Held at 20 A while stuck, scaled by 0.7 at the breakaway")
+ax.title(a, "Integrator", "Held at 20 A while stuck, scaled by 0.7 at the breakaway (3 net hall steps)")
 
 fig.tight_layout()
 ax.save(fig, out)
