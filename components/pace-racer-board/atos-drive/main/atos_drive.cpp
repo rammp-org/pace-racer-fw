@@ -1715,8 +1715,11 @@ std::string health_report(std::string_view what) {
     r.boot = g_stuck_boot.load();
     r.stuck_now = g_stuck_now.load(std::memory_order_relaxed);
     r.ev = s_stuck_ev.read();
-    if (g_sup)
+    r.max_a = motor::kDriveMaxAmps;
+    if (g_sup) {
       r.sup = g_sup->stall_counts();
+      r.supply = g_sup->take_supply_peak();
+    }
     return stuck::stuck_json(r);
   }
   if (what == "restart") {

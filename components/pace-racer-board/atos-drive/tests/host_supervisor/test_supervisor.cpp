@@ -25,7 +25,9 @@ struct Fake {
   float vel_rpm{NAN}, vel_ramp{NAN};
   float pos_maxrpm{NAN};
   int velocity_calls{0}, position_calls{0};
+  float cap{NAN}; ///< cap_amps of the last torque / velocity / position call
 };
+static float g_lim_amps = NAN; ///< what Hooks::max_amps ('lim') returns; NAN = unset
 
 static supervisor::Supervisor make(Fake &f) {
   supervisor::Hooks h;
@@ -33,16 +35,19 @@ static supervisor::Supervisor make(Fake &f) {
   h.uncoast = [] {};
   h.idle = [] {};
   h.reset_controllers = [] {};
-  h.torque = [](float, float, float) {};
-  h.velocity = [&f](float rpm, float ramp, float, float) {
+  h.torque = [&f](float, float cap, float) { f.cap = cap; };
+  h.velocity = [&f](float rpm, float ramp, float cap, float) {
     f.vel_rpm = rpm;
     f.vel_ramp = ramp;
+    f.cap = cap;
     f.velocity_calls++;
   };
-  h.position = [&f](float, float maxrpm, float, bool) {
+  h.position = [&f](float, float maxrpm, float cap, bool) {
     f.pos_maxrpm = maxrpm;
+    f.cap = cap;
     f.position_calls++;
   };
+  h.max_amps = [] { return std::isnan(g_lim_amps) ? 1e9f : g_lim_amps; };
   h.measure = [&f] { return f.m; };
   return supervisor::Supervisor(std::move(h), rammp::AxisId::DRIVE_LEFT);
 }
@@ -115,6 +120,85 @@ static void test_accel_ceiling() {
   CHECK(s.board_state() == rammp::BoardState::HOLDING);
   CHECK(f.position_calls > 0);
   CHECK(near(f.pos_maxrpm, motor::kHoldMaxRpm));
+}
+
+// D59: kDriveMaxAmps is the cap with torque_limit 0 and the upper bound on any
+// torque_limit, in every mode and in safe stop; torque_limit_eff reports it.
+static void test_drive_ceiling() {
+  using rammp::ControlMode;
+  const float ceil_a = motor::kDriveMaxAmps;
+  const float ceil_nm = ceil_a * motor::kKt;
+  if (motor::kName == std::string_view("hub20"))
+    CHECK(ceil_a == 22.0f);
+  else
+    CHECK(ceil_a == motor::kMaxAmps); // off: as before
+  uint8_t seq = 1;
+  for (ControlMode mode :
+       {ControlMode::TORQUE, ControlMode::VELOCITY, ControlMode::POSITION, ControlMode::HOLD}) {
+    Fake f;
+    auto s = make(f);
+    g_fake_now_us = 1000000;
+    for (float lim : {0.0f, 1.5f * ceil_nm, 1000.0f, 0.5f * ceil_nm}) {
+      auto c = vel_cmd(seq++, 1.0f, 0.0f);
+      c.mode = mode;
+      c.torque = 1000.0f; // asks for far more than any cap
+      c.torque_limit = lim;
+      f.cap = NAN;
+      s.on_command(c);
+      tick(s);
+      CHECK(s.board_state() == rammp::BoardState::ARMED);
+      const float want = lim > 0 && lim < ceil_nm ? lim : ceil_nm;
+      CHECK(near(s.state().torque_limit_eff, want, 1e-3f));
+      CHECK(near(f.cap, want / motor::kKt, 1e-3f));
+    }
+    // A lower 'lim' (Hooks::max_amps) still wins.
+    g_lim_amps = 0.5f * ceil_a;
+    auto c = vel_cmd(seq++, 1.0f, 0.0f);
+    c.mode = mode;
+    s.on_command(c);
+    tick(s);
+    CHECK(near(f.cap, 0.5f * ceil_a, 1e-3f));
+    g_lim_amps = NAN;
+    // Safe stop takes its cap from the same place.
+    auto stop = vel_cmd(seq++, 1.0f, 0.0f);
+    stop.mode = mode;
+    stop.torque_limit = 1000.0f;
+    stop.requested_state = rammp::RequestedState::SAFE_STOP;
+    f.m.velocity_rad_s = 3.0f;
+    s.on_command(stop);
+    tick(s);
+    CHECK(s.board_state() == rammp::BoardState::SAFE_STOPPING);
+    CHECK(near(f.cap, ceil_a, 1e-3f));
+  }
+  std::printf("  %s: drive ceiling %.1f A (%.1f N.m) in TORQUE, VELOCITY, POSITION, HOLD and safe "
+              "stop\n",
+              motor::kName, (double)ceil_a, (double)ceil_nm);
+
+  // The budget at a steady kDriveMaxAmps: the cap stays at it until the fold
+  // reaches it, then follows the fold down (hub20: 3.9 s full, 22 A to 4.6 s).
+  if (motor::kContAmps < motor::kMaxAmps) {
+    Fake f;
+    auto s = make(f);
+    g_fake_now_us = 1000000;
+    float t_below = -1;
+    for (int i = 0; i < 1000 && t_below < 0; i++) {
+      f.m.iq = f.cap > 0 ? f.cap : ceil_a; // the wheel draws whatever it is allowed
+      auto c = vel_cmd(seq++, 1.0f, 0.0f);
+      s.on_command(c);
+      tick(s);
+      if (f.cap < ceil_a - 0.01f)
+        t_below = i * 0.01f;
+    }
+    const float cont2 = motor::kContAmps * motor::kContAmps;
+    const float budget = (motor::kMaxAmps * motor::kMaxAmps - cont2) * motor::kPeakSeconds;
+    const float frac = (ceil_a - motor::kContAmps) / (motor::kMaxAmps - motor::kContAmps);
+    const float expect = (budget - frac * 0.25f * budget) / (ceil_a * ceil_a - cont2);
+    std::printf("  %s: at a steady %.0f A the cap first drops at %.2f s (expected %.2f s; the fold "
+                "starts at %.2f s)\n",
+                motor::kName, (double)ceil_a, (double)t_below, (double)expect,
+                (double)(0.75f * budget / (ceil_a * ceil_a - cont2)));
+    CHECK(t_below > 0 && near(t_below, expect, 0.05f));
+  }
 }
 
 static void test_slew_rising() {
@@ -251,6 +335,7 @@ static void test_cmd_stats() {
 }
 
 int main() {
+  test_drive_ceiling();
   std::printf("profile %s: accel ceiling %.0f rpm/s, iq slew %.1f A/ms\n", motor::kName,
               motor::kMaxAccelRpmS, motor::kIqSlewAPerMs);
   test_accel_ceiling();
