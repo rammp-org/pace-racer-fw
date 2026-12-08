@@ -259,11 +259,12 @@ force and its window is 3 s. FAULT(STALL) then clears itself to DISARMED after
 1 s of a fresh DISARMED or ESTOP request; an ARMED stop does not count, so the
 wheel never re-arms itself while the MIB is still in a driving state, and the
 operator enables the drive again. The third stall within 60 s latches as
-before. D58b: the stuck clamp is 22.5 A (full 30 A iq from a 10.7 rpm
-command while stuck); in the hall speed sub-mode driving torque rolls off
-once the wheel runs 4 rpm past its own setpoint (zero at 8 rpm past) and is
-never turned into braking; and the stall guard also counts a stuck wheel as
-asked to move, so the stuck threshold may later go below 10 rpm. Every constant is in `motor_params.hpp` with its off value; the
+before. Since image c the stuck clamp is 25 A: the chair's left wheel needed 25 to
+27 A of iq to break away with the clamp at 20 A. An overshoot limiter
+(`kOvershootBandRpm`, driving torque rolls off past the wheel's own setpoint)
+is in the code but off on hub20: it did not help in the model. The stall
+guard also counts a stuck wheel as asked to move, so the stuck threshold may
+later go below 10 rpm. Every constant is in `motor_params.hpp` with its off value; the
 other profiles use the off values. First guesses, not yet run on a wheel.
 
 Hub20 also slews the iq reference (D40, `kIqSlewAPerMs`, 2 A/ms): a rising
