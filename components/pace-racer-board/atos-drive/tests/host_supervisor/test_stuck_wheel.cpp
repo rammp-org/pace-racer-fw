@@ -46,7 +46,18 @@ static constexpr Params kOn{.no_step_s = motor::kStuckNoStepS,
                             .ramp_a_s = motor::kStuckRampApS,
                             .integ_amps = motor::kStuckIntegAmps,
                             .keep = motor::kBreakawayKeep,
-                            .break_steps = motor::kStuckBreakSteps};
+                            .break_steps = motor::kStuckBreakSteps,
+                            .overshoot_band_rpm = motor::kOvershootBandRpm};
+// The image before D58b (6095f5f: 0.20 s, 25 A/s, 20 A, no overshoot limiter,
+// 10 rpm threshold), for the D58b comparison.
+static constexpr Params kImageA{.no_step_s = 0.20f,
+                                .min_target_rpm = 10.0f,
+                                .hold_rpm = motor::kStuckHoldRpm,
+                                .ramp_a_s = 25.0f,
+                                .integ_amps = 20.0f,
+                                .keep = motor::kBreakawayKeep,
+                                .break_steps = motor::kStuckBreakSteps,
+                                .overshoot_band_rpm = 0.0f};
 static constexpr Params kOff{.min_target_rpm = motor::kStuckMinTargetRpm}; // every other field off
 static constexpr float kDt = 50.0e-6f;                                     // FOC tick, 20 kHz
 static constexpr int kStallTicksOff = 40000;                               // 2 s, before D58
@@ -159,7 +170,7 @@ static void test_detector() {
   {
     Detector d;
     for (int i = 0; i < 20000; i++)
-      CHECK(d.update(kOn, 20.0f, 9.9f, 0, 10.0f, kDt) == Event::NONE);
+      CHECK(d.update(kOn, 20.0f, motor::kStuckMinTargetRpm - 0.1f, 0, 10.0f, kDt) == Event::NONE);
     CHECK(!d.stuck() && d.dir() == 0);
   }
   // A wheel turning at or above the hold speed never gets stuck: at 15 rpm it
@@ -276,6 +287,37 @@ static void test_detector() {
 }
 
 // ---- Stall guard and the supervisor's latch ----------------------------------------
+
+// ---- Overshoot limiter (D58b) ---------------------------------------------------------
+
+static void test_overshoot_cap() {
+  using stuck::overshoot_cap;
+  const float band = 4.0f;
+  // Off: as is.
+  CHECK(overshoot_cap(20.0f, 10.0f, 30.0f, 0.0f) == 20.0f);
+  // At rest, or torque against motion (braking, a downhill hold, a reversal): untouched.
+  CHECK(overshoot_cap(20.0f, 10.0f, 0.0f, band) == 20.0f);
+  CHECK(overshoot_cap(-20.0f, 10.0f, 30.0f, band) == -20.0f);
+  CHECK(overshoot_cap(20.0f, -10.0f, -30.0f, band) == 20.0f);
+  // Driving torque: full up to set + band, half at set + 1.5 band, zero from set + 2 band.
+  CHECK(overshoot_cap(20.0f, 10.0f, 13.9f, band) == 20.0f);
+  CHECK(overshoot_cap(20.0f, 10.0f, 14.0f, band) == 20.0f);
+  CHECK(std::fabs(overshoot_cap(20.0f, 10.0f, 16.0f, band) - 10.0f) < 1e-4f);
+  CHECK(overshoot_cap(20.0f, 10.0f, 18.0f, band) == 0.0f);
+  CHECK(overshoot_cap(20.0f, 10.0f, 80.0f, band) == 0.0f); // never negative
+  // Reverse direction, mirrored.
+  CHECK(std::fabs(overshoot_cap(-20.0f, -10.0f, -16.0f, band) - (-10.0f)) < 1e-4f);
+  CHECK(overshoot_cap(-20.0f, -10.0f, -18.5f, band) == 0.0f);
+  // Setpoint at zero (rest hold, or the setpoint ramped down to 0): the band
+  // is a deadband around zero, so a creeping wheel is never touched.
+  CHECK(overshoot_cap(5.0f, 0.0f, 3.9f, band) == 5.0f);
+  CHECK(overshoot_cap(5.0f, 0.0f, 9.0f, band) == 0.0f);
+  // Reversal: setpoint already negative, wheel still forward, the loop still
+  // asking forward torque (rare): measured against 0, not against the setpoint.
+  CHECK(overshoot_cap(5.0f, -10.0f, 3.0f, band) == 5.0f);
+  CHECK(overshoot_cap(5.0f, -10.0f, 9.0f, band) == 0.0f);
+  CHECK(overshoot_cap(-5.0f, -10.0f, 9.0f, band) == -5.0f); // braking: untouched
+}
 
 static void test_stall_guard() {
   stuck::StallGuard g;
@@ -585,12 +627,13 @@ Result run(const Params &p, int stall_ticks, Plant pl, CmdFn cmd, float t_end, f
         r.max_integ_stuck = std::max(r.max_integ_stuck, std::fabs(h_integ));
       r.max_integ = std::max(r.max_integ, std::fabs(h_integ));
       iqref = std::clamp(kKp * serr + h_integ, -amps, amps);
+      iqref = stuck::overshoot_cap(iqref, h_set, rpm_meas, p.overshoot_band_rpm);
       const float want = iqref;
       iqref = foc::slew_rising(want, h_iq, kSlewAPerS * kDt);
       if (iqref != want && (want > iqref ? h_integ > integ_prev : h_integ < integ_prev))
         h_integ = det.restore(p, integ_prev, amps);
       h_iq = iqref;
-      const bool wants_motion = std::fabs(h_set) > kStallMinSet;
+      const bool wants_motion = std::fabs(h_set) > kStallMinSet || det.stuck();
       if (guard.update(wants_motion, std::fabs(h_integ), det.integ_clamp(p, amps), 0.8f, st,
                        stall_ticks)) {
         tripped = true;
@@ -651,6 +694,11 @@ float cmd_start_planned(float t) { return planned(t, 3.0f); }
 float cmd_slow_planned(float t) { return std::min(1.2f, 1.0f * t) * kRadSToRpm; }
 float cmd_big(float) { return 60.0f; }
 float cmd_steady(float t) { return planned(t, 1.85f); }
+/// The MIB's lower twist speed: 0.9 rad/s, then 0.6 rad/s from 2.0 s (8.6 -> 5.7 rpm).
+float cmd_twist_slow(float t) { return t < 2.0f ? planned(t, 0.9f) : 0.6f * kRadSToRpm; }
+float cmd_six_rpm(float t) { return std::min(6.0f, 70.7f * t); }
+float cmd_zero(float) { return 0.0f; }
+float cmd_go_stop(float t) { return t < 2.5f ? planned(t, 2.0f) : 0.0f; }
 
 void print_row(const char *name, const Result &b, const Result &a) {
   auto rs = [](float rpm) { return rpm / kRadSToRpm; };
@@ -667,6 +715,36 @@ void print_row(const char *name, const Result &b, const Result &a) {
 
 static void test_simulation() {
   using namespace sim;
+  // The hall PLL's speed estimate at a steady low speed, with a hall placement
+  // error of up to 15 % of a step on each boundary: how far it reads above the
+  // true speed, against kOvershootBandRpm (the limiter's deadband).
+  {
+    const float off[6] = {0.0f, 0.15f, -0.10f, 0.12f, -0.15f, 0.05f};
+    const float wn = 2.0f * motor::kPi * motor::kHallPllHz;
+    const float pkp = 2.0f * 0.7f * wn, pki = wn * wn;
+    float worst = 0;
+    for (float rpm : {5.0f, 7.0f, 10.0f, 12.0f, 15.0f, 20.0f}) {
+      const float w = rpm / kRadSToRpm;
+      float th = 0, pth = 0, pw = w, lo = 1e9f, hi = -1e9f;
+      for (int i = 0; i < 20 * 20000; i++) {
+        th += w * kDt;
+        int st = (int)std::floor(th / kStepRad);
+        if (th < (st + off[((st % 6) + 6) % 6]) * kStepRad)
+          st--;
+        const float e = std::clamp(st * kStepRad - pth, -0.5f, 0.5f);
+        pw += pki * e * kDt;
+        pth += (pw + pkp * e) * kDt;
+        if (i > 10 * 20000) {
+          lo = std::min(lo, pw * kRadSToRpm);
+          hi = std::max(hi, pw * kRadSToRpm);
+        }
+      }
+      std::printf("  hall PLL at %.0f rpm, 15 %% placement error: reads %.2f .. %.2f rpm\n",
+                  (double)rpm, (double)lo, (double)hi);
+      worst = std::max(worst, hi - rpm);
+    }
+    CHECK(motor::kOvershootBandRpm == 0.0f || worst < 0.5f * motor::kOvershootBandRpm);
+  }
   std::printf("  simulation (a model, not a measurement): before D58 / with D58\n");
   // Today's time to the clamp, from the gains: a locked wheel, command steps.
   {
@@ -766,35 +844,38 @@ static void test_simulation() {
     }
   }
 
-  // 3. Normal starts: how many enter the stuck state, and what that does to
-  //    them against before (peak speed, time to 90 % of the command).
+  // 3. Normal starts: how many enter the stuck state, how many the overshoot
+  //    limiter touches, and what each does to them against before D58 (peak
+  //    speed, time to 90 % of the command).
   {
-    int runs = 0, stuck_runs = 0, same = 0;
-    float worst_peak = 0, worst_late = 0, worst_early = 0;
-    for (float J : {2.0f, 3.4f, 5.0f}) {
-      for (float ts : {2.0f, 6.0f, 10.0f, 12.0f}) {
-        for (float phase : {0.0f, 0.5f, 0.99f}) { // where in its first step the wheel starts
-          Plant easy;
-          easy.J = J;
-          easy.Ts = ts;
-          easy.Tk = 0.67f * ts;
-          easy.th = phase * kStepRad;
-          for (CmdFn f : {cmd_start, cmd_start_planned, cmd_slow_planned, cmd_steady, cmd_big}) {
-            for (float ramp : {kRampMib, motor::kMaxAccelRpmS, 30.0f}) {
-              const Result b =
-                  run(kOff, kStallTicksOff, easy, f, 2.0f, ramp, motor::kMaxAmps, true);
-              const Result a =
-                  run(kOn, motor::kStallTicks, easy, f, 2.0f, ramp, motor::kMaxAmps, true);
-              runs++;
-              if (a.iq_trace == b.iq_trace && a.w_trace == b.w_trace)
-                same++;
-              CHECK(a.stuck_events > 0 || (a.iq_trace == b.iq_trace && a.w_trace == b.w_trace));
-              CHECK(a.t_trip < 0);
-              if (a.stuck_events > 0) {
-                stuck_runs++;
+    struct Starts {
+      int runs = 0, same = 0, stuck = 0, limited = 0;
+      float stuck_peak = 0, lim_peak = -9, late = 0, early = 0;
+    };
+    auto starts = [&](const Params &p) {
+      Starts r;
+      for (float J : {2.0f, 3.4f, 5.0f}) {
+        for (float ts : {2.0f, 6.0f, 10.0f, 12.0f}) {
+          for (float phase : {0.0f, 0.5f, 0.99f}) { // where in its first step the wheel starts
+            Plant easy;
+            easy.J = J;
+            easy.Ts = ts;
+            easy.Tk = 0.67f * ts;
+            easy.th = phase * kStepRad;
+            for (CmdFn f : {cmd_start, cmd_start_planned, cmd_slow_planned, cmd_steady, cmd_big}) {
+              for (float ramp : {kRampMib, motor::kMaxAccelRpmS, 30.0f}) {
+                const Result b =
+                    run(kOff, kStallTicksOff, easy, f, 2.0f, ramp, motor::kMaxAmps, true);
+                const Result a =
+                    run(p, motor::kStallTicks, easy, f, 2.0f, ramp, motor::kMaxAmps, true);
+                r.runs++;
+                CHECK(a.t_trip < 0);
+                if (a.iq_trace == b.iq_trace && a.w_trace == b.w_trace) {
+                  r.same++;
+                  continue;
+                }
                 const float wa = *std::max_element(a.w_trace.begin(), a.w_trace.end());
                 const float wb = *std::max_element(b.w_trace.begin(), b.w_trace.end());
-                worst_peak = std::max(worst_peak, wa - wb);
                 const float goal = 0.9f * a.cmd_trace.back() / kRadSToRpm;
                 auto reach = [&](const std::vector<float> &w) {
                   for (size_t k = 0; k < w.size(); k++)
@@ -803,14 +884,43 @@ static void test_simulation() {
                   return 2.0f;
                 };
                 const float late = reach(a.w_trace) - reach(b.w_trace);
-                worst_late = std::max(worst_late, late);
-                worst_early = std::min(worst_early, late);
+                r.late = std::max(r.late, late);
+                r.early = std::min(r.early, late);
+                if (a.stuck_events > 0) {
+                  r.stuck++;
+                  r.stuck_peak = std::max(r.stuck_peak, wa - wb);
+                } else {
+                  r.limited++;
+                  r.lim_peak = std::max(r.lim_peak, wa - wb);
+                }
               }
             }
           }
         }
       }
-    }
+      return r;
+    };
+    auto show = [](const char *name, const Starts &r) {
+      std::printf("  normal starts, %-22s: %d runs, %d identical to before; %d enter the stuck "
+                  "state (peak at most %+.2f rad/s against before); %d touched only by the "
+                  "limiter (peak at most %+.2f rad/s); 90 %% of the command %+.2f to %+.2f s\n",
+                  name, r.runs, r.same, r.stuck, (double)r.stuck_peak, r.limited,
+                  (double)(r.limited ? r.lim_peak : 0.0f), (double)r.early, (double)r.late);
+    };
+    Params a10 = kImageA;
+    Params lim10 = kImageA;
+    lim10.overshoot_band_rpm = 4.0f;
+    Params a5 = kImageA;
+    a5.min_target_rpm = 5.0f;
+    show("image A", starts(a10));
+    show("A + limiter", starts(lim10));
+    show("A + 5 rpm", starts(a5));
+    const Starts k = starts(kOn);
+    show("this build", k);
+    // A false stuck may change a start, but not into a lurch: at most 0.1 rad/s
+    // above the peak before D58. The limiter alone may only lower a peak.
+    CHECK(k.stuck_peak <= 0.1f);
+    CHECK(k.limited == 0 || k.lim_peak <= 1e-3f);
     // Where a start from rest first counts as stuck (J 3.4, the planned 1.85 rad/s).
     float first = -1;
     for (float ts = 2.0f; ts <= 46.0f && first < 0; ts += 1.0f) {
@@ -821,12 +931,9 @@ static void test_simulation() {
       if (run(kOn, motor::kStallTicks, pl, cmd_steady, 2.0f, kRampMib).stuck_events > 0)
         first = ts;
     }
-    std::printf("  normal starts: %d runs (J 2-5, Ts 2-12 N.m, 3 start phases, 5 commands, 3 "
-                "ramps): %d identical to before tick for tick, %d enter the stuck state; of "
-                "those, peak speed at most %+.2f rad/s against before, 90 %% of the command "
-                "%+.2f to %+.2f s against before. A start first counts as stuck at Ts %.0f N.m "
-                "(%.1f A) for J 3.4, planned 1.85 rad/s\n",
-                runs, same, stuck_runs, (double)worst_peak, (double)worst_early, (double)worst_late,
+    std::printf("  normal starts: J 2-5, Ts 2-12 N.m, 3 start phases, 5 commands, 3 ramps. A "
+                "start first counts as stuck at Ts %.0f N.m (%.1f A) for J 3.4, planned 1.85 "
+                "rad/s\n",
                 (double)first, (double)(first / motor::kKt));
   }
 
@@ -955,14 +1062,14 @@ static void test_simulation() {
   // 8. Sensitivity of the first guesses: kBreakawayKeep x kStuckRampApS, means
   //    (and worst) over the seven twist plants above. For tuning on the chair.
   {
-    auto sweep = [&](const char *name, const Params &p, int stall) {
+    auto sweep = [&](const char *name, const Params &p, int stall, CmdFn cmd = cmd_twist) {
       float brk = 0, over = 0, worst_over = 0, mean = 0, worst_mean = 9, past = 0;
       for (const auto &c : cases) {
         Plant pl;
         pl.J = c.J;
         pl.Ts = c.Ts;
         pl.Tk = c.Tk;
-        const Result r = run(p, stall, pl, cmd_twist, 6.0f, kRampMib);
+        const Result r = run(p, stall, pl, cmd, 6.0f, kRampMib);
         const float m = r.mean_cmd_rpm != 0 ? r.mean_rpm / r.mean_cmd_rpm : 0;
         brk += r.t_break / 7;
         over += r.overshoot_rpm / kRadSToRpm / 7;
@@ -980,7 +1087,7 @@ static void test_simulation() {
                 (double)motor::kStuckHoldRpm, (double)motor::kStuckNoStepS);
     sweep("before D58", kOff, kStallTicksOff);
     {
-      Params p = kOn; // the first guesses, before the chair retune
+      Params p = kImageA; // the first guesses, before the chair retune
       p.no_step_s = 0.30f;
       p.ramp_a_s = 10.0f;
       p.integ_amps = 20.0f;
@@ -995,7 +1102,7 @@ static void test_simulation() {
                          Alt{"0.20 s, 15 A/s, 25 A", 0.20f, 15.0f, 25.0f, 0.7f},
                          Alt{"0.30 s, 25 A/s, 25 A", 0.30f, 25.0f, 25.0f, 0.7f},
                          Alt{"0.20 s, 25 A/s, 25 A, k.5", 0.20f, 25.0f, 25.0f, 0.5f}}) {
-      Params p = kOn;
+      Params p = kImageA;
       p.no_step_s = x.no_step;
       p.ramp_a_s = x.ramp;
       p.integ_amps = x.clamp;
@@ -1003,7 +1110,7 @@ static void test_simulation() {
       sweep(x.name, p, motor::kStallTicks);
     }
     for (int bs : {1, 2, 3, 4}) {
-      Params p = kOn;
+      Params p = kImageA;
       p.break_steps = bs;
       char name[40];
       std::snprintf(name, sizeof(name), "this PR, break %d step%s", bs, bs > 1 ? "s" : "");
@@ -1011,12 +1118,122 @@ static void test_simulation() {
     }
     for (float ramp : {10.0f, 15.0f, 20.0f}) {
       for (float keep : {0.7f, 0.85f, 1.0f}) {
-        Params p = kOn;
+        Params p = kImageA;
         p.ramp_a_s = ramp;
         p.keep = keep;
         char name[40];
         std::snprintf(name, sizeof(name), "ramp %2.0f A/s, keep %.2f", (double)ramp, (double)keep);
         sweep(name, p, motor::kStallTicks);
+      }
+    }
+
+    // 9. D58b: the overshoot limiter, a 25 A stuck clamp, and a 5 rpm threshold.
+    {
+      Params lim = kImageA;
+      lim.overshoot_band_rpm = 4.0f;
+      Params lim25 = lim;
+      lim25.integ_amps = 25.0f;
+      Params lim25t5 = lim25;
+      lim25t5.min_target_rpm = 5.0f;
+      struct Row {
+        const char *name;
+        Params p;
+        int stall;
+      };
+      const Row rows[] = {{"before D58", kOff, kStallTicksOff},
+                          {"image A (6095f5f)", kImageA, motor::kStallTicks},
+                          {"A + limiter (20 A)", lim, motor::kStallTicks},
+                          {"A + limiter + 25 A", lim25, motor::kStallTicks},
+                          {"A + limiter + 25 A + 5 rpm", lim25t5, motor::kStallTicks},
+                          {"this build (kOn)", kOn, motor::kStallTicks}};
+      std::printf("  D58b, twist 1.85 -> 1.35 rad/s (wheel 17.7 -> 12.9 rpm):\n");
+      for (const Row &r : rows)
+        sweep(r.name, r.p, r.stall);
+      std::printf(
+          "  D58b, slow twist 0.9 -> 0.6 rad/s (wheel 8.6 -> 5.7 rpm, the MIB's lower twist "
+          "speed):\n");
+      for (const Row &r : rows)
+        sweep(r.name, r.p, r.stall, cmd_twist_slow);
+      std::printf("  D58b, stuck clamp with the limiter and 5 rpm (twist / slow twist):\n");
+      for (float clamp : {20.0f, 22.5f, 25.0f, 27.5f, 30.0f}) {
+        Params p = lim25t5;
+        p.integ_amps = clamp;
+        char name[40];
+        std::snprintf(name, sizeof(name), "limiter, 5 rpm, %.1f A", (double)clamp);
+        sweep(name, p, motor::kStallTicks);
+        sweep(name, p, motor::kStallTicks, cmd_twist_slow);
+      }
+      // The final constants, asserted: overshoot no worse than before D58 on the
+      // slow twist (the fast twist is asserted in 1), per plant past the largest
+      // command and on the mean over the plants.
+      float ob = 0, oa = 0;
+      for (const auto &c : cases) {
+        Plant pl;
+        pl.J = c.J;
+        pl.Ts = c.Ts;
+        pl.Tk = c.Tk;
+        const Result b = run(kOff, kStallTicksOff, pl, cmd_twist_slow, 6.0f, kRampMib);
+        const Result a = run(kOn, motor::kStallTicks, pl, cmd_twist_slow, 6.0f, kRampMib);
+        CHECK(a.over_max_rpm <= b.over_max_rpm + 0.5f);
+        CHECK(a.max_iq <= motor::kMaxAmps + 1e-3f);
+        CHECK(a.t_trip < 0 || b.t_trip > 0);
+        ob += b.overshoot_rpm;
+        oa += a.overshoot_rpm;
+      }
+      CHECK(oa <= ob);
+
+      // A blocked wheel under a 6 rpm command must trip; a rest hold never does.
+      {
+        Plant held;
+        held.Ts = 1e9f;
+        const Result b = run(kOff, kStallTicksOff, held, cmd_six_rpm, 20.0f, kRampMib);
+        const Result ia = run(kImageA, motor::kStallTicks, held, cmd_six_rpm, 20.0f, kRampMib);
+        const Result a = run(kOn, motor::kStallTicks, held, cmd_six_rpm, 20.0f, kRampMib);
+        Params p5 = kOn;
+        p5.min_target_rpm = 5.0f;
+        const Result a5 = run(p5, motor::kStallTicks, held, cmd_six_rpm, 20.0f, kRampMib);
+        std::printf("  blocked wheel, 6 rpm command: trip before D58 %.2f s, image A %.2f s, this "
+                    "build %.2f s; with a 5 rpm threshold %.2f s (stuck %d, integrator max %.1f A, "
+                    "heat max %.0f %%)\n",
+                    (double)b.t_trip, (double)ia.t_trip, (double)a.t_trip, (double)a5.t_trip,
+                    a5.stuck_events, (double)a5.max_integ_stuck, (double)(100 * a5.heat_max_frac));
+        // The guard sees a stuck wheel under a command below its own 10 rpm.
+        CHECK(a5.t_trip > 0 && a5.t_trip < 6.0f);
+        if (motor::kStuckMinTargetRpm < 6.0f)
+          CHECK(a.t_trip > 0 && a.t_trip < 6.0f);
+        Plant creep;
+        creep.creep_steps_s = 0.5f; // pushed along at rest (a slope, a hand)
+        const Result r = run(kOn, motor::kStallTicks, creep, cmd_zero, 30.0f, kRampMib);
+        std::printf("  rest hold, wheel pushed 0.5 steps/s for 30 s: trip %.2f s, stuck %d\n",
+                    (double)r.t_trip, r.stuck_events);
+        CHECK(r.t_trip < 0 && r.stuck_events == 0);
+        const Result r5 = run(p5, motor::kStallTicks, creep, cmd_zero, 30.0f, kRampMib);
+        CHECK(r5.t_trip < 0 && r5.stuck_events == 0); // and with a 5 rpm threshold
+      }
+
+      // Decelerations: the setpoint ramps down faster than the wheel coasts.
+      // The loop brakes (torque against motion), which the limiter never touches.
+      {
+        Plant easy;
+        easy.Ts = 10.0f;
+        easy.Tk = 7.0f;
+        for (float ramp : {kRampMib, motor::kMaxAccelRpmS}) {
+          const Result ia = run(kImageA, motor::kStallTicks, easy, cmd_go_stop, 5.0f, ramp,
+                                motor::kMaxAmps, true);
+          const Result a =
+              run(kOn, motor::kStallTicks, easy, cmd_go_stop, 5.0f, ramp, motor::kMaxAmps, true);
+          float dw = 0, last_a = 0, last_ia = 0;
+          for (size_t k = 0; k < a.w_trace.size(); k++) {
+            dw = std::max(dw, std::fabs(a.w_trace[k] - ia.w_trace[k]));
+            if (std::fabs(a.w_trace[k]) > 0.01f)
+              last_a = k * 0.001f;
+            if (std::fabs(ia.w_trace[k]) > 0.01f)
+              last_ia = k * 0.001f;
+          }
+          std::printf("  2 rad/s then stop, board ramp %.0f rpm/s: speed differs by at most %.3f "
+                      "rad/s from image A; stopped at %.2f / %.2f s\n",
+                      (double)ramp, (double)dw, (double)last_ia, (double)last_a);
+        }
       }
     }
   }
@@ -1047,6 +1264,7 @@ static void test_budget() {
 
 int main() {
   test_detector();
+  test_overshoot_cap();
   test_stall_guard();
   test_stall_latch();
   test_evidence();

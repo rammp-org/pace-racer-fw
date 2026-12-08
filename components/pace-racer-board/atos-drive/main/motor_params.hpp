@@ -333,6 +333,14 @@ inline constexpr float kBreakawayKeep = 0.7f;
 // steps +-1 or +-2 as the current rises and falls stays stuck, and the guard's
 // window is never broken by a bleed. Off: 1 (the first step).
 inline constexpr int kStuckBreakSteps = 3;
+// Overshoot limiter (D58b, stuck::overshoot_cap), hall speed sub-mode: driving
+// torque is untouched up to h_set + this band and falls to zero at h_set +
+// 2 x band; torque against motion is never touched. Off: 0. 4 rpm: the 2 Hz
+// hall PLL's ripple at a steady 5 to 20 rpm is at most 1.7 rpm peak to peak
+// in the model, with a 15 % hall placement error on each boundary (under
+// 1 rpm at 10 to 20 rpm), and it overshoots a 0 -> 15 rpm step by 0.8 rpm,
+// so a wheel tracking its setpoint stays inside the first band.
+inline constexpr float kOvershootBandRpm = 0.0f;
 // Stall guard window, FOC ticks at 20 kHz. Off: 40000 (2 s).
 inline constexpr int kStallTicks = 60000;
 // A STALL fault clears itself to DISARMED once the master has disarmed the
@@ -353,6 +361,7 @@ inline constexpr float kStuckRampApS = 0.0f;
 inline constexpr float kStuckIntegAmps = 0.0f;
 inline constexpr float kBreakawayKeep = 1.0f;
 inline constexpr int kStuckBreakSteps = 1;
+inline constexpr float kOvershootBandRpm = 0.0f;
 inline constexpr int kStallTicks = 40000;
 inline constexpr uint32_t kStallAutoClearMs = 0;
 inline constexpr uint32_t kStallLatchCount = 1;

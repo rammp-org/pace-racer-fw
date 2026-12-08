@@ -582,11 +582,19 @@ static constexpr stuck::Params kStuck{.no_step_s = motor::kStuckNoStepS,
                                       .ramp_a_s = motor::kStuckRampApS,
                                       .integ_amps = motor::kStuckIntegAmps,
                                       .keep = motor::kBreakawayKeep,
-                                      .break_steps = motor::kStuckBreakSteps};
+                                      .break_steps = motor::kStuckBreakSteps,
+                                      .overshoot_band_rpm = motor::kOvershootBandRpm};
 static_assert(motor::kStuckNoStepS == 0.0f || motor::kStuckBreakSteps > stuck::kStallNoMotionSteps,
               "a breakaway must need more net steps than the stall guard calls no motion");
-static_assert(motor::kStuckMinTargetRpm == kStallMinSetRpm,
-              "\"motion wanted\" must mean the same to the stuck detector and the stall guard");
+// The stall guard counts a wheel as asked to move when |h_set| > kStallMinSetRpm
+// (also the rest hold's pull-back cap, so a rest hold, target 0, never counts)
+// or when the stuck detector says stuck. Stuck needs a target and setpoint over
+// kStuckMinTargetRpm, so a wheel stuck under a 5 to 10 rpm command is still
+// guarded, and a rest hold (target 0) is never stuck. The detector's threshold
+// may therefore sit at or below the guard's, not above it: a wheel the guard
+// calls "asked to move" must also be one the detector can call stuck.
+static_assert(motor::kStuckMinTargetRpm <= kStallMinSetRpm,
+              "the stuck detector must cover every setpoint the stall guard calls motion");
 static_assert(motor::kStuckHoldRpm == 0.0f || motor::kStuckHoldRpm > kStallMinSetRpm,
               "a held setpoint must still count as motion wanted for the stall guard");
 stuck::Detector g_stuck;
@@ -1078,6 +1086,12 @@ IRAM_ATTR void foc_task_fn(void *) {
           iqref = std::clamp(iqref, rev_cap, fwd_cap);
         }
       }
+      // Overshoot limiter (D58b): in the hall speed sub-mode, driving torque
+      // rolls off once the wheel runs kOvershootBandRpm past its own setpoint
+      // (zero at twice the band); torque against motion is untouched and it
+      // never brakes by itself (stuck_wheel.hpp overshoot_cap). Off: band 0.
+      if (sub == HALL_SPEED && !esrc)
+        iqref = stuck::overshoot_cap(iqref, h_set, rpm_meas, kStuck.overshoot_band_rpm);
       // iq slew (D40), last, so it covers every sub-mode and the governor's
       // brake: a rising |iq| grows at most g_iq_slew A/ms; anything toward
       // zero passes at once. Torque mode too: a slew is board protection, and
@@ -1117,7 +1131,8 @@ IRAM_ATTR void foc_task_fn(void *) {
         const uint8_t hs = g_hall_poller.raw_state();
         hall_illegal_ticks = (hs == 0 || hs == 7) ? hall_illegal_ticks + 1 : 0;
         const int steps_now = g_hall_poller.steps();
-        const bool wants_motion = sub != HALL_TORQUE && std::fabs(h_set) > kStallMinSetRpm;
+        const bool wants_motion =
+            sub != HALL_TORQUE && (std::fabs(h_set) > kStallMinSetRpm || g_stuck.stuck());
         const bool stalled =
             stall_guard.update(wants_motion, std::fabs(h_integ), g_stuck.integ_clamp(kStuck, amps),
                                kStallIntegFrac, steps_now, motor::kStallTicks);

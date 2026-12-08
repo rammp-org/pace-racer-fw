@@ -74,6 +74,7 @@ struct Params {
   float integ_amps{0.0f};     ///< integrator clamp while stuck, A; 0 = amps
   float keep{1.0f};           ///< integrator kept at BREAKAWAY / RELEASED; 1 = all
   int break_steps{1};         ///< net steps in the commanded direction = BREAKAWAY; 1 = first
+  float overshoot_band_rpm{0.0f}; ///< overshoot_cap() band; 0 = no limiter
 };
 
 /// Net hall steps over a stall window that still count as "no motion" (a
@@ -230,6 +231,28 @@ private:
   int ref_steps_{0};
   int last_progress_{0};
 };
+
+// ---- Overshoot limiter (D58b) ---------------------------------------------------
+
+/// Driving torque past the wheel's own setpoint (hall speed sub-mode). A wheel
+/// that breaks free of stiction, or any wheel running ahead of its setpoint,
+/// gets no more driving torque once its measured speed is past |set_rpm| +
+/// band in its direction of motion: full up to set + band, linear to zero at
+/// set + 2 band. Only driving torque (iq in the direction of motion) is
+/// scaled, and never below zero: torque that opposes motion (braking, a
+/// downhill hold, a reversal) and a wheel at rest are untouched, and the
+/// limiter never brakes by itself. The first band is a deadband over the
+/// speed estimate's ripple, so a wheel tracking its setpoint never sees it.
+/// band <= 0: off (iqref returned as is).
+inline float overshoot_cap(float iqref, float set_rpm, float rpm_meas, float band) {
+  if (band <= 0.0f || iqref * rpm_meas <= 0.0f)
+    return iqref; // off, at rest, or torque against motion
+  const float d = rpm_meas > 0.0f ? 1.0f : -1.0f;
+  const float past = d * rpm_meas - std::max(d * set_rpm, 0.0f) - band;
+  if (past <= 0.0f)
+    return iqref;
+  return iqref * std::max(0.0f, 1.0f - past / band);
+}
 
 // ---- Supervisor side: a STALL fault that clears itself ------------------------
 
