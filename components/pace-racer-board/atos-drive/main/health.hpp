@@ -14,7 +14,9 @@
 //   PACE?restart  what ended the last boot and the network as it was then,
 //                 and the watchdogs as they stand (self_restart.hpp, D57)
 //   PACE?stuck    the stuck-wheel settings, counters, and the last breakaway
-//                 and stall trip (stuck_wheel.hpp, D58)
+//                 and stall trip (stuck_wheel.hpp, D58); the drive ceiling and
+//                 the estimated supply power peaks, since boot and since the
+//                 last read (D59)
 //
 // A firmware older than this answers all four with the "PACE?" reply (it
 // matches on the first five bytes), so a logger can tell by the keys.

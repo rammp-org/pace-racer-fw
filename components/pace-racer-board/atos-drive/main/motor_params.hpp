@@ -191,6 +191,29 @@ inline constexpr bool kTripLeaky = false;
 inline constexpr int kTripFastConversions = 0;
 #endif
 
+/// Drive ceiling, A (D59): the |iq| in force when a command's torque_limit is
+/// 0, and the most any torque_limit can ask for, in every mode (the
+/// supervisor's cap_amps_locked() is the one place every mode's cap comes
+/// from). The I^2t budget (kMaxAmps, kContAmps, kPeakSeconds) is unchanged and
+/// folds below it as before. Off: kMaxAmps.
+#if defined(ATOS_MOTOR_HUB20)
+// 22 A (34 N.m), the datasheet peak. On the chair (2026-12-08, fw 0.4.26) the
+// 48 V supply's 15 A limit tripped twice in ordinary turns and both wheels
+// latched DRV_FAULT 0x80 (UVLO); breakaways had taken 17.9 to 29.5 A per wheel,
+// 30.0 A on the left wheel just before the first trip. An ESTIMATE, not a
+// measurement (supply current is not measured): if the loss at a stall goes
+// with I^2 and two wheels near 28 A made the trip, 22 A is about 60 % of that
+// power. Cost: the hardest from-rest twists seen (25 to 29.5 A) now stall-trip
+// instead of breaking away. Budget at a steady 22 A: full for 3.9 s, the fold
+// reaches 22 A at 4.6 s, then settles toward kContAmps. The MIB can still ask
+// for less with torque_limit; it cannot ask for more.
+inline constexpr float kDriveMaxAmps = 22.0f;
+#else
+inline constexpr float kDriveMaxAmps = kMaxAmps;
+#endif
+static_assert(kDriveMaxAmps > 0.0f && kDriveMaxAmps <= kMaxAmps,
+              "kDriveMaxAmps is a ceiling under kMaxAmps");
+
 /// Whether the board keeps its console quiet unless asked (R7). The chair's
 /// wheels are sealed: nobody reads their UART or their 10 Hz CSV, and at
 /// 115200 baud every byte printed there is 87 us that the printing task spends
@@ -310,24 +333,21 @@ inline constexpr float kStuckHoldRpm = 15.0f;
 // error ramps to the 120 rpm error clamp on a large command.
 inline constexpr float kStuckRampApS = 25.0f;
 // Integrator clamp while stuck, A (min with the ceiling in force, so never
-// above it). Off: 0 (the ceiling, as for a moving wheel). 25 A (image c)
-// from the chair data with the 20 A clamp (2026-12-08, 6095f5f): the clamp
-// bound on the left wheel, breakaways at integrator 19.6 A / iq 26.9 A
-// (cmd 15.3 rpm) and 20.0 A / 25.0 A (cmd 11.3 rpm); the others needed
-// 11.6 to 12.8 A / 20.6 to 20.7 A. While stuck, iq is Kp x (hold error) +
-// this clamp. The plant model puts the twist overshoot at 25 A back above the
-// level before D58 (0.35 rad/s mean against 0.31; 0.34 past the largest
-// command against 0.24; 22.5 A is the largest that stays under both), but
-// the chair's measured need of 25 to 27 A outranks the model's friction
-// guesses. A stall trip with the integrator at this clamp (PACE?stuck "trip")
-// says it is still too low. I^2t: the integrator alone at 25 A for the 3 s
-// stall window uses (25^2 - 15^2) x 3 = 1200 A^2s, 89 % of the 1350 A^2s
-// budget, so the ceiling starts to fold inside the window (2.5 s); in
-// practice iq is at the 30 A ceiling while stuck, which starts the fold at
-// 1.5 s at any clamp. The stuck clamp folds with the ceiling (min(ceiling,
-// 25 A)) and the guard judges "pushing" against it, so it still trips (model:
-// held wheel 4.1 s, ceiling down to 15.9 A).
-inline constexpr float kStuckIntegAmps = 25.0f;
+// above it). Off: 0 (the ceiling, as for a moving wheel). 20 A (D59, fw
+// 0.4.27), down from 25 A in 0.4.26. The 0.4.26 clamp bounded only the
+// integrator: while stuck iq is Kp x (hold error) + this clamp, so on the
+// chair (2026-12-08) breakaways still took 17.9 to 29.5 A of iq and the left
+// wheel reached the 30 A ceiling (iq 30.0 A, integrator 24.3 A) just before
+// the supply's 15 A limit tripped. kDriveMaxAmps (22 A) now bounds the total;
+// at 20 A the integrator leaves the proportional term 2 A of headroom under it
+// at the 15 rpm hold. Chair breakaways measured with the 20 A clamp (6095f5f):
+// integrator 19.6 A / iq 26.9 A and 20.0 A / 25.0 A on the left wheel (those
+// now stall-trip), 11.6 to 12.8 A / 20.6 to 20.7 A otherwise (those still
+// break away). A stall trip with the integrator at this clamp (PACE?stuck
+// "trip") says the wheel needed more than the ceiling allows. I^2t: 22 A for
+// the 3 s stall window uses (22^2 - 15^2) x 3 = 777 A^2s, 58 % of the
+// 1350 A^2s budget, so the ceiling does not fold inside the window.
+inline constexpr float kStuckIntegAmps = 20.0f;
 // Integrator kept at a breakaway (and when the command drops or reverses while
 // stuck), once. Off: 1.
 inline constexpr float kBreakawayKeep = 0.7f;
@@ -397,7 +417,7 @@ inline constexpr float kTunePllMinHz = 0.5f, kTunePllMaxHz = 50.0f;
 
 // Firmware version reported in MotorState (major<<24 | minor<<16 | patch).
 // cppcheck-suppress badBitmaskCheck ; major 0 spelled out on purpose
-inline constexpr uint32_t kFwVersion = (0u << 24) | (4u << 16) | 26u;
+inline constexpr uint32_t kFwVersion = (0u << 24) | (4u << 16) | 27u;
 
 // Conversions.
 inline constexpr float kPi = 3.14159265358979f;

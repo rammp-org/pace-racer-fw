@@ -51,13 +51,17 @@
 // growing. torque_limit_eff reports it. Profiles with kContAmps == kMaxAmps
 // have no budget.
 //
+// Drive ceiling (D59): the cap never exceeds motor::kDriveMaxAmps (hub20 22 A,
+// else kMaxAmps), whether torque_limit is 0 or asks for more; a lower
+// torque_limit is honoured. One place, cap_amps_locked(), for every mode.
+//
 // Tuning (D37): a MotorTuning with a NEW tuning_req_id is clamped to the
 // motor_params bounds and handed to Hooks::tuning on the next tick, live,
 // whatever the state; the integrator is not reset, so a gain change under way
 // is a change of slope, not a bump. The one exception: a negative speed_kp or
 // speed_ki sets that gain to exactly 0 (API v3), and with ki = 0 the loop holds
-// its integrator at 0, so turning the integrator off also drops what it held. The wire is SI (A per rad/s, A per rad,
-// Hz); the hooks and the loop are A/rpm. The values in force come back in
+// its integrator at 0, so turning the integrator off also drops what it held. The wire is SI (A per
+// rad/s, A per rad, Hz); the hooks and the loop are A/rpm. The values in force come back in
 // MotorState every tick, converted the other way.
 
 #include <algorithm>
@@ -126,8 +130,8 @@ struct Hooks {
   /// New outer-loop tune, already clamped, in the loop's units. `persist` =
   /// also save to NVS (the app defers the flash write to a task that may block).
   std::function<void(float kp_rpm, float ki_rpm, float pll_hz, bool persist)> tuning;
-  /// The app's live |iq| clamp ('lim' target), if lower than kMaxAmps; unset =
-  /// kMaxAmps. Read so torque_limit_eff reports the torque the drive can give.
+  /// The app's live |iq| clamp ('lim' target), if lower than kDriveMaxAmps;
+  /// unset = kDriveMaxAmps. Read so torque_limit_eff reports the torque the drive can give.
   std::function<float()> max_amps;
 };
 
@@ -221,6 +225,13 @@ public:
     return stall_counts_;
   }
 
+  /// Estimated supply power peaks, W (D59): since boot and since the last call,
+  /// which restarts the second one. For PACE?stuck.
+  stuck::SupplyPeak::Pair take_supply_peak() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return supply_peak_.take();
+  }
+
   /// In a soft command timeout (D55): stopping or holding, not latched.
   bool soft_timeout() const {
     std::lock_guard<std::mutex> lk(mutex_);
@@ -244,6 +255,7 @@ public:
     const Measured m = hooks_.measure ? hooks_.measure() : Measured{};
     std::lock_guard<std::mutex> lk(mutex_);
     update_peak_budget_locked(m);
+    supply_peak_.sample(m.vd, m.id, m.vq, m.iq);
     using rammp::BoardState;
     using rammp::ControlMode;
     using rammp::FaultCode;
@@ -667,8 +679,11 @@ private:
 
   float cap_amps_locked() {
     const float lim = have_cmd_ ? cmd_.torque_limit : 0.0f;
+    // D59: kDriveMaxAmps is the ceiling with torque_limit 0 and the most any
+    // torque_limit can ask for, in every mode and in safe stop (all take their
+    // cap from here). The budget fold (peak_cap_amps_) still works from kMaxAmps.
     float amps =
-        hooks_.max_amps ? std::min(motor::kMaxAmps, hooks_.max_amps()) : motor::kMaxAmps;
+        hooks_.max_amps ? std::min(motor::kDriveMaxAmps, hooks_.max_amps()) : motor::kDriveMaxAmps;
     amps = std::min(amps, peak_cap_amps_);
     const float ceiling = amps * motor::kKt;
     const float eff = (lim > 0 ? std::min(lim, ceiling) : ceiling);
@@ -787,6 +802,7 @@ private:
   bool stall_soft_{false}; ///< in FAULT(STALL) that clears itself after a stop
   stuck::StallLatch stall_latch_;
   stuck::SupCounts stall_counts_{};
+  stuck::SupplyPeak supply_peak_;          ///< D59, sampled every tick
   float heat_{0};                          ///< A^2*s above kContAmps^2 (D39)
   float peak_cap_amps_{motor::kMaxAmps};   ///< ceiling the budget allows now
   int64_t last_budget_us_{0};

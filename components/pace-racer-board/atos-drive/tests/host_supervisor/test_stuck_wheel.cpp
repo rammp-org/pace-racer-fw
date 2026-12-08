@@ -424,13 +424,32 @@ static void test_evidence() {
   w.cmd_rpm = w.set_rpm = -9999.9f; // |rpm| <= kMaxRpm in the firmware
   w.integ_a = w.iq_a = w.amps = -999.99f;
   r.ev.trip = r.ev.brk = w;
+  r.max_a = 99999.9f;
+  r.supply = {1e9f, 1e9f}; // printed clamped to 99999
   const std::string js = stuck::stuck_json(r);
   std::printf("  PACE?stuck worst case %zu of %zu B\n", js.size(), health::kMaxReplyBytes);
   CHECK(js.size() <= health::kMaxReplyBytes);
   CHECK(js.find("\"reply\":\"stuck\"") != std::string::npos);
   CHECK(js.find("\"trip\":{\"boot\":") != std::string::npos);
   CHECK(js.find("\"brk\":{\"boot\":") != std::string::npos);
+  CHECK(js.find("\"supply_w\":{\"boot\":99999,\"read\":99999}") != std::string::npos);
   CHECK(js.back() == '}');
+
+  // D59: the supply power peaks, since boot and since the last read.
+  {
+    stuck::SupplyPeak sp;
+    sp.sample(2.0f, 1.0f, 10.0f, 20.0f);   // 1.5 x (2 + 200) = 303 W
+    sp.sample(-5.0f, 0.0f, -10.0f, 20.0f); // regenerating: not a peak
+    sp.sample(NAN, 1.0f, 1.0f, 1.0f);
+    auto p = sp.take();
+    CHECK(std::fabs(p.boot_w - 303.0f) < 1e-3f && std::fabs(p.read_w - 303.0f) < 1e-3f);
+    sp.sample(1.0f, 0.0f, 10.0f, 10.0f); // 150 W
+    p = sp.take();
+    CHECK(std::fabs(p.boot_w - 303.0f) < 1e-3f && std::fabs(p.read_w - 150.0f) < 1e-3f);
+    p = sp.take();
+    CHECK(p.read_w == 0.0f && p.boot_w > 300.0f);
+    CHECK(sizeof(stuck::SupplyPeak) == 8);
+  }
 }
 
 // ---- Plant simulation ------------------------------------------------------------------
@@ -1273,6 +1292,152 @@ static void test_simulation() {
       }
     }
   }
+
+  // 10. D59 (fw 0.4.27): the kDriveMaxAmps ceiling (22 A) and the 20 A stuck
+  //     clamp, against 0.4.26 (30 A ceiling, 25 A clamp). Sections 1-9 run at
+  //     the 30 A ceiling (amps_cap's default), so they judge the detector
+  //     alone; this one judges the ceiling. A plant needs Ts / Kt of iq to
+  //     break away; under the ceiling it cannot, and the stall guard trips.
+  {
+    Params v26 = kOn;
+    v26.integ_amps = 25.0f;
+    const float cap = motor::kDriveMaxAmps;
+    std::printf(
+        "  D59, 0.4.26 (30 A ceiling, 25 A clamp) / 0.4.27 (%.0f A ceiling, %.0f A clamp):\n",
+        (double)cap, (double)motor::kStuckIntegAmps);
+    struct Twist {
+      CmdFn fn;
+      const char *what;
+    };
+    const Twist twists[] = {{cmd_twist, "twist 1.85 -> 1.35 rad/s"},
+                            {cmd_twist_slow, "slow twist 0.9 -> 0.6 rad/s"}};
+    for (const Twist &tw : twists) {
+      int lost = 0, both = 0;
+      float brk_o = 0, brk_a = 0, sum_over_o = 0, sum_over_a = 0, past_o = 0, past_a = 0;
+      std::printf("    %s\n", tw.what);
+      for (const auto &c : cases) {
+        Plant pl;
+        pl.J = c.J;
+        pl.Ts = c.Ts;
+        pl.Tk = c.Tk;
+        const Result o = run(v26, motor::kStallTicks, pl, tw.fn, 6.0f, kRampMib, motor::kMaxAmps);
+        const Result a = run(kOn, motor::kStallTicks, pl, tw.fn, 6.0f, kRampMib, cap);
+        const float need = c.Ts / motor::kKt;
+        std::printf("    %-30s needs %4.1f A | brk %5.2f / %5.2f s | trip %5.2f / %5.2f s | iq max "
+                    "%4.1f / %4.1f A | over cmd %.2f / %.2f, past largest %.2f / %.2f rad/s\n",
+                    c.name, (double)need, (double)o.t_break, (double)a.t_break, (double)o.t_trip,
+                    (double)a.t_trip, (double)o.max_iq, (double)a.max_iq,
+                    (double)(o.overshoot_rpm / kRadSToRpm), (double)(a.overshoot_rpm / kRadSToRpm),
+                    (double)(o.over_max_rpm / kRadSToRpm), (double)(a.over_max_rpm / kRadSToRpm));
+        CHECK(a.max_iq <= cap + 1e-3f);
+        CHECK(a.max_integ_stuck <= motor::kStuckIntegAmps + 1e-3f);
+        if (need < cap - 0.5f) // under the ceiling: breaks away, no trip
+          CHECK(a.t_break > 0 && a.t_trip < 0);
+        // Over it: never breaks away. Under the fast twist (above the guard's
+        // 10 rpm) the guard trips; under the slow one (8.6 rpm) neither the
+        // detector nor the guard sees motion wanted, as in 0.4.26 (whose Ts 45
+        // plants did not break away there either), and the budget folds the
+        // ceiling to kContAmps.
+        if (need > cap) {
+          CHECK(a.t_break < 0);
+          if (tw.fn == cmd_twist)
+            CHECK(a.t_trip > 0 && a.t_trip < 6.0f);
+        }
+        if (o.t_break > 0 && a.t_break < 0)
+          lost++;
+        if (o.t_break > 0 && a.t_break > 0) {
+          both++;
+          brk_o += o.t_break;
+          brk_a += a.t_break;
+          sum_over_o += o.overshoot_rpm;
+          sum_over_a += a.overshoot_rpm;
+          past_o = std::max(past_o, o.over_max_rpm);
+          past_a = std::max(past_a, a.over_max_rpm);
+        }
+      }
+      const float k = both > 0 ? 1.0f / both : 0.0f;
+      std::printf("    %s: %d of 7 plants no longer break away (stall trip); the %d that still do: "
+                  "brk %.2f / %.2f s, over cmd %.2f / %.2f rad/s, past largest %.2f / %.2f rad/s\n",
+                  tw.what, lost, both, (double)(brk_o * k), (double)(brk_a * k),
+                  (double)(sum_over_o * k / kRadSToRpm), (double)(sum_over_a * k / kRadSToRpm),
+                  (double)(past_o / kRadSToRpm), (double)(past_a / kRadSToRpm));
+    }
+    if (const char *dir = std::getenv("STUCK_SIM_CSV")) {
+      // Two plants, 1 ms rows, for the PR figure: the nominal one (needs
+      // 28.8 A) and Ts 30 (19.2 A), 0.4.26 and 0.4.27.
+      Plant hard, easy;
+      easy.Ts = 30.0f;
+      easy.Tk = 20.0f;
+      const Result h6 =
+          run(v26, motor::kStallTicks, hard, cmd_twist, 5.0f, kRampMib, motor::kMaxAmps, true);
+      const Result h7 = run(kOn, motor::kStallTicks, hard, cmd_twist, 5.0f, kRampMib, cap, true);
+      const Result e6 =
+          run(v26, motor::kStallTicks, easy, cmd_twist, 5.0f, kRampMib, motor::kMaxAmps, true);
+      const Result e7 = run(kOn, motor::kStallTicks, easy, cmd_twist, 5.0f, kRampMib, cap, true);
+      const std::string path = std::string(dir) + "/ceiling_sim_twist.csv";
+      if (FILE *f = std::fopen(path.c_str(), "w")) {
+        std::fprintf(f, "t_s,cmd_rad_s,ts45_v26_w,ts45_v26_iq,ts45_v27_w,ts45_v27_iq,ts30_v26_w,"
+                        "ts30_v26_iq,ts30_v27_w,ts30_v27_iq\n");
+        const size_t n =
+            std::min({h6.w_trace.size(), h7.w_trace.size(), e6.w_trace.size(), e7.w_trace.size()});
+        for (size_t k = 0; k < n; k++)
+          std::fprintf(f, "%.3f,%.4f,%.4f,%.3f,%.4f,%.3f,%.4f,%.3f,%.4f,%.3f\n",
+                       (double)(k * 0.001f), (double)(h6.cmd_trace[k] / kRadSToRpm),
+                       (double)h6.w_trace[k], (double)h6.iq_trace[k], (double)h7.w_trace[k],
+                       (double)h7.iq_trace[k], (double)e6.w_trace[k], (double)e6.iq_trace[k],
+                       (double)e7.w_trace[k], (double)e7.iq_trace[k]);
+        std::fclose(f);
+        std::printf("    wrote %s\n", path.c_str());
+      }
+    }
+    // Where the ceiling bites, J 3.4, Tk 0.67 Ts, the twist.
+    {
+      float last = 0, t_last = 0;
+      for (float ts = 20.0f; ts <= 46.0f; ts += 1.0f) {
+        Plant pl;
+        pl.Ts = ts;
+        pl.Tk = 0.67f * ts;
+        const Result a = run(kOn, motor::kStallTicks, pl, cmd_twist, 6.0f, kRampMib, cap);
+        if (a.t_break > 0) {
+          last = ts;
+          t_last = a.t_break;
+        }
+      }
+      std::printf(
+          "    twist, largest static friction that still breaks away: Ts %.0f N.m (%.1f A), "
+          "at %.2f s\n",
+          (double)last, (double)(last / motor::kKt), (double)t_last);
+      CHECK(last / motor::kKt <= cap);
+    }
+    // Blocked wheels: the trip, 0.4.26 / 0.4.27.
+    {
+      Plant held;
+      held.Ts = 1e9f;
+      const Result o =
+          run(v26, motor::kStallTicks, held, cmd_steady, 8.0f, kRampMib, motor::kMaxAmps);
+      const Result a = run(kOn, motor::kStallTicks, held, cmd_steady, 8.0f, kRampMib, cap);
+      const Result o2 =
+          run(v26, motor::kStallTicks, held, cmd_big, 8.0f, motor::kMaxAccelRpmS, motor::kMaxAmps);
+      const Result a2 =
+          run(kOn, motor::kStallTicks, held, cmd_big, 8.0f, motor::kMaxAccelRpmS, cap);
+      Plant spring;
+      spring.Ts = 1e9f;
+      spring.spring_nm_rad = motor::kKt * motor::kMaxAmps / (1.5f * kStepRad);
+      const Result o3 =
+          run(v26, motor::kStallTicks, spring, cmd_steady, 20.0f, kRampMib, motor::kMaxAmps);
+      const Result a3 = run(kOn, motor::kStallTicks, spring, cmd_steady, 20.0f, kRampMib, cap);
+      std::printf(
+          "    blocked wheel trip: held, 1.85 rad/s %.2f / %.2f s (heat max %.0f / %.0f %%); "
+          "held, 60 rpm step %.2f / %.2f s; spring (bounces) %.2f / %.2f s\n",
+          (double)o.t_trip, (double)a.t_trip, (double)(100 * o.heat_max_frac),
+          (double)(100 * a.heat_max_frac), (double)o2.t_trip, (double)a2.t_trip, (double)o3.t_trip,
+          (double)a3.t_trip);
+      CHECK(a.t_trip > 0 && a.t_trip < 6.0f);
+      CHECK(a2.t_trip > 0 && a2.t_trip < 6.0f);
+      CHECK(a3.t_trip > 0 && a3.t_trip < 6.0f);
+      CHECK(a.max_iq <= cap + 1e-3f && a2.max_iq <= cap + 1e-3f && a3.max_iq <= cap + 1e-3f);
+    }
+  }
 }
 
 // ---- I^2t budget: 3 s at the stuck clamp -------------------------------------------------
@@ -1296,6 +1461,14 @@ static void test_budget() {
   // guard judges against it, so a folded ceiling keeps the guard armed (the
   // held-wheel and blocked-wheel runs above assert the trip).
   CHECK(heat <= kBudget * 1.0f);
+  // D59: a stuck wheel now draws at most kDriveMaxAmps (test_supervisor
+  // checks the cap's fold timing at it, tick for tick).
+  const float d2 = motor::kDriveMaxAmps * motor::kDriveMaxAmps - kCont2;
+  std::printf("  at the %.0f A drive ceiling the fold starts at %.2f s; the stall window uses %.0f "
+              "%% of the budget\n",
+              (double)motor::kDriveMaxAmps, (double)(0.75f * kBudget / d2),
+              (double)(100 * d2 * window_s / kBudget));
+  CHECK(d2 * window_s < 0.75f * kBudget); // no fold inside the stall window
 }
 
 int main() {

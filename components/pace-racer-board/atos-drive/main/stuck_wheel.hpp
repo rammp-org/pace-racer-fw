@@ -445,11 +445,43 @@ struct SupCounts {
   uint32_t latched{0};     ///< latched for real (auto-clear off, or the latch_count-th)
 };
 
+/// Peak of the estimated supply power per wheel, W (D59): 1.5 x (vd.id +
+/// vq.iq), the dq power with this firmware's amplitude-invariant Clarke, so
+/// motor-side only (no bridge losses). Sampled by the supervisor at 100 Hz from
+/// the loop's last values, so a peak shorter than 10 ms can be missed. Supply
+/// current is not measured anywhere; this is the nearest the board has.
+/// Regeneration (negative) is not tracked. 8 bytes.
+class SupplyPeak {
+public:
+  struct Pair {
+    float boot_w{0}; ///< since boot
+    float read_w{0}; ///< since the last take()
+  };
+  void sample(float vd, float id, float vq, float iq) {
+    const float p = 1.5f * (vd * id + vq * iq);
+    if (!(p > 0.0f)) // regeneration, zero or NaN
+      return;
+    boot_w_ = std::max(boot_w_, p);
+    read_w_ = std::max(read_w_, p);
+  }
+  /// Both peaks; restarts the since-read one.
+  Pair take() {
+    const Pair r{boot_w_, read_w_};
+    read_w_ = 0.0f;
+    return r;
+  }
+
+private:
+  float boot_w_{0}, read_w_{0};
+};
+
 struct Report {
   health::Identity id;
   Params params;
   ClearPolicy clear;
   float stall_window_s{0};
+  float max_a{0};          ///< the drive ceiling in force with torque_limit 0 (D59)
+  SupplyPeak::Pair supply; ///< estimated supply power peaks, W (D59)
   uint32_t boot{0}; ///< this boot's number since power-on
   bool stuck_now{false};
   EvidenceCopy ev;
@@ -466,7 +498,7 @@ inline void append_snap(std::string &s, const char *key, const Snap &n) {
                   (double)n.amps, n.stuck_ms, n.steps);
 }
 
-/// {"reply":"stuck",...,"params":{..},"count":{..},"trip":{..},"brk":{..}}.
+/// {"reply":"stuck",...,"params":{..},"count":{..},"supply_w":{..},"trip":{..},"brk":{..}}.
 /// Floats are bounded in the firmware (rpm by kMaxRpm, amps by the ceiling);
 /// test_health-style worst case in test_stuck_wheel.cpp.
 inline std::string stuck_json(const Report &r) {
@@ -475,11 +507,12 @@ inline std::string stuck_json(const Report &r) {
   health::append_identity(s, "stuck", r.id);
   health::appendf(s,
                   ",\"params\":{\"no_step_ms\":%" PRIu32 ",\"min_rpm\":%.1f,\"hold_rpm\":%.1f"
-                  ",\"ramp_a_s\":%.1f,\"integ_a\":%.1f,\"keep\":%.2f,\"stall_s\":%.2f",
+                  ",\"ramp_a_s\":%.1f,\"integ_a\":%.1f,\"keep\":%.2f,\"stall_s\":%.2f"
+                  ",\"max_a\":%.1f",
                   (uint32_t)std::lround(r.params.no_step_s * 1000.0f),
                   (double)r.params.min_target_rpm, (double)r.params.hold_rpm,
                   (double)r.params.ramp_a_s, (double)r.params.integ_amps, (double)r.params.keep,
-                  (double)r.stall_window_s);
+                  (double)r.stall_window_s, (double)r.max_a);
   health::appendf(s,
                   ",\"clear_ms\":%" PRIu32 ",\"latch\":%" PRIu32 ",\"latch_window_s\":%" PRIu32
                   "},\"boot\":%" PRIu32 ",\"stuck_now\":%d,\"valid\":%d",
@@ -491,6 +524,10 @@ inline std::string stuck_json(const Report &r) {
                   ",\"latched\":%" PRIu32 "}",
                   r.ev.counts.stuck, r.ev.counts.brk, r.ev.counts.released, r.ev.counts.trip,
                   r.sup.faults, r.sup.auto_clears, r.sup.latched);
+  // Bounded for the reply buffer: the firmware's |v| and |i| give a few kW.
+  const auto watts = [](float w) { return (double)std::clamp(w, 0.0f, 99999.0f); };
+  health::appendf(s, ",\"supply_w\":{\"boot\":%.0f,\"read\":%.0f}", watts(r.supply.boot_w),
+                  watts(r.supply.read_w));
   append_snap(s, "trip", r.ev.trip);
   append_snap(s, "brk", r.ev.brk);
   s += "}";
