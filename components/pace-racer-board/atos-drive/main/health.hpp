@@ -13,6 +13,8 @@
 //                 reading is
 //   PACE?restart  what ended the last boot and the network as it was then,
 //                 and the watchdogs as they stand (self_restart.hpp, D57)
+//   PACE?stuck    the stuck-wheel settings, counters, and the last breakaway
+//                 and stall trip (stuck_wheel.hpp, D58)
 //
 // A firmware older than this answers all four with the "PACE?" reply (it
 // matches on the first five bytes), so a logger can tell by the keys.
@@ -171,6 +173,12 @@ struct Health {
   bool rec_on{false};
   uint32_t rec_seq{0}, rec_since_power_on{0}, rec_incomplete{0}, rec_last_incomplete_seq{0};
   const char *rec_last_incomplete{"none"};
+  // Stuck wheel (stuck_wheel.hpp, D58): stuck episodes, breakaways and stall
+  // trips since power-on (RTC memory); stalls that cleared themselves and
+  // stalls latched since boot (supervisor). Printed saturating at 65535 to
+  // keep the reply's bound; PACE?stuck has the full counters and the last
+  // breakaway and stall trip.
+  uint32_t stuck_n{0}, stuck_brk{0}, stuck_trip{0}, stuck_clr{0}, stuck_latch{0};
 };
 
 inline std::string health_json(const Health &h) {
@@ -216,6 +224,9 @@ inline std::string health_json(const Health &h) {
           ",\"last_incomplete\":\"%.10s\",\"last_incomplete_seq\":%" PRIu32 "}",
           h.rec_on ? 1 : 0, h.rec_seq, h.rec_since_power_on, h.rec_incomplete,
           h.rec_last_incomplete, h.rec_last_incomplete_seq);
+  const auto u16 = [](uint32_t v) { return (unsigned)std::min<uint32_t>(v, 65535u); };
+  appendf(s, ",\"stuck\":{\"n\":%u,\"brk\":%u,\"trip\":%u,\"clr\":%u,\"latch\":%u}", u16(h.stuck_n),
+          u16(h.stuck_brk), u16(h.stuck_trip), u16(h.stuck_clr), u16(h.stuck_latch));
   appendf(s,
           ",\"console\":{\"csv_quiet\":%d,\"uart_waits\":%d,\"uart_dropped\":%" PRIu32
           ",\"log_dropped\":%" PRIu32 ",\"log_peak\":%" PRIu32 "}}",
