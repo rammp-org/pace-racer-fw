@@ -259,7 +259,11 @@ force and its window is 3 s. FAULT(STALL) then clears itself to DISARMED after
 1 s of a fresh DISARMED or ESTOP request; an ARMED stop does not count, so the
 wheel never re-arms itself while the MIB is still in a driving state, and the
 operator enables the drive again. The third stall within 60 s latches as
-before. Every constant is in `motor_params.hpp` with its off value; the
+before. D58b: the stuck clamp is 22.5 A (full 30 A iq from a 10.7 rpm
+command while stuck); in the hall speed sub-mode driving torque rolls off
+once the wheel runs 4 rpm past its own setpoint (zero at 8 rpm past) and is
+never turned into braking; and the stall guard also counts a stuck wheel as
+asked to move, so the stuck threshold may later go below 10 rpm. Every constant is in `motor_params.hpp` with its off value; the
 other profiles use the off values. First guesses, not yet run on a wheel.
 
 Hub20 also slews the iq reference (D40, `kIqSlewAPerMs`, 2 A/ms): a rising
