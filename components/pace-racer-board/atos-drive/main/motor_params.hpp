@@ -321,9 +321,11 @@ inline constexpr float kBreakawayKeep = 0.7f;
 inline constexpr int kStuckBreakSteps = 3;
 // Stall guard window, FOC ticks at 20 kHz. Off: 40000 (2 s).
 inline constexpr int kStallTicks = 60000;
-// A STALL fault clears itself to DISARMED once the command has asked for no
-// motion (DISARMED, ESTOP, SAFE_STOP, COAST, HOLD or zero velocity) for this
-// long, fresh. Off: 0 (latched until a CLEAR_FAULT, as before).
+// A STALL fault clears itself to DISARMED once the master has disarmed the
+// wheel (a DISARMED or ESTOP request) for this long, fresh. An ARMED stop
+// does not count: the MIB keeps the wheels ARMED at rest in its autonomy
+// states, and a clear there would re-arm the wheel with no operator action.
+// Off: 0 (latched until a CLEAR_FAULT, as before).
 inline constexpr uint32_t kStallAutoClearMs = 1000;
 // The kStallLatchCount-th stall inside kStallLatchWindowMs latches for real.
 // Off: 1 (every stall latches; same as kStallAutoClearMs 0).

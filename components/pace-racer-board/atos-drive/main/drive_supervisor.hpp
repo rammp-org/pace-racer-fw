@@ -275,7 +275,7 @@ public:
       }
     }
 
-    // 2a. A self-clearing stall (D58): the master has asked for no motion,
+    // 2a. A self-clearing stall (D58): the master has disarmed the wheel,
     //     fresh, for kStallAutoClearMs -> DISARMED, as a clear would.
     if (state_.state == BoardState::FAULT && fault_ == FaultCode::STALL && stall_soft_) {
       const bool fresh = have_cmd_ && cmd_age_ms_locked() < motor::kWatchdogMs;
@@ -588,26 +588,16 @@ private:
     stall_soft_ = !latch;
   }
 
-  /// The newest command asks for no motion (D58): a stop or Hi-Z request, or
-  /// ARMED with COAST, HOLD or a zero velocity. TORQUE and POSITION do not count.
+  /// The master has disarmed the wheel (D58): a DISARMED or ESTOP request.
+  /// An ARMED stop (COAST, HOLD, zero velocity) and SAFE_STOP do not count: the
+  /// MIB keeps a wheel ARMED at rest in AUTONOMOUS, SHARED and PUSH_ASSIST and
+  /// only stops the planner on a fault there, so a clear on an ARMED stop
+  /// would re-arm the wheel and let the next setpoint drive the chair with no
+  /// operator action. In DRIVE_ENABLED the MIB goes to IDLE once at rest and
+  /// sends DISARMED, so the operator must enable the drive again.
   bool stop_command_locked() const {
-    switch (cmd_.requested_state) {
-    case rammp::RequestedState::DISARMED:
-    case rammp::RequestedState::ESTOP:
-    case rammp::RequestedState::SAFE_STOP:
-      return true;
-    case rammp::RequestedState::ARMED:
-      break;
-    }
-    switch (cmd_.mode) {
-    case rammp::ControlMode::COAST:
-    case rammp::ControlMode::HOLD:
-      return true;
-    case rammp::ControlMode::VELOCITY:
-      return std::fabs(cmd_.velocity) < 1.0e-3f;
-    default:
-      return false;
-    }
+    return cmd_.requested_state == rammp::RequestedState::DISARMED ||
+           cmd_.requested_state == rammp::RequestedState::ESTOP;
   }
 
   /// The hard timeout or flapping, with the wheel held: FAULT(WATCHDOG) as the

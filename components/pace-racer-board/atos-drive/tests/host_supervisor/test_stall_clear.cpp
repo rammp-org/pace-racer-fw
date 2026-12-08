@@ -1,6 +1,6 @@
 // Host test for the self-clearing stall (D58): FAULT(STALL) is entered and
 // unloaded as before, then clears itself to DISARMED once the command has
-// asked for no motion, fresh, for kStallAutoClearMs; the kStallLatchCount-th
+// disarmed the wheel (DISARMED or ESTOP), fresh, for kStallAutoClearMs; the kStallLatchCount-th
 // stall in kStallLatchWindowMs latches as before. Built once per motor
 // profile: hub20 has it on, the others keep the latch (the off values).
 
@@ -65,6 +65,12 @@ struct Rig {
     cmd.velocity = v;
     cmd.accel_limit = 7.4f;
   }
+  /// What the MIB sends once it has left the driving states (IDLE).
+  void disarm() {
+    cmd.requested_state = RequestedState::DISARMED;
+    cmd.mode = ControlMode::VELOCITY;
+    cmd.velocity = 0.0f;
+  }
   /// `ms` of 100 Hz ticks with a command every 50 ms (0 = none).
   void run(int ms, bool send = true) {
     for (int t = 0; t < ms; t += 10) {
@@ -123,14 +129,25 @@ int main() {
     r.run(10000);
     CHECK(r.st() == BoardState::FAULT && r.fault() == FaultCode::STALL);
     CHECK(r.uncoasts == u && r.hiz);
-    // The MIB stops (zero velocity): DISARMED after kStallAutoClearMs, not before.
+    // The MIB stops the planner but stays ARMED (AUTONOMOUS, SHARED,
+    // PUSH_ASSIST, or DRIVE_ENABLED before the planner is at rest): zero
+    // velocity, then COAST at rest. Never clears: it would re-arm the wheel.
     r.drive(0.0f);
+    r.run(5000);
+    r.cmd.mode = ControlMode::COAST;
+    r.run(5000);
+    CHECK(r.st() == BoardState::FAULT && r.fault() == FaultCode::STALL);
+    // The MIB leaves the driving state and disarms: DISARMED after
+    // kStallAutoClearMs, not before, and it stays DISARMED.
+    r.disarm();
     const int took = r.run_until_clear(5000);
     if (kOn) {
-      std::printf("  stop -> DISARMED after %d ms of zero velocity\n", took);
+      std::printf("  DISARMED request -> DISARMED after %d ms\n", took);
       CHECK(took >= (int)motor::kStallAutoClearMs && took <= (int)motor::kStallAutoClearMs + 60);
-      // ARMED + 0 is a normal arm request: the board arms through the usual path.
-      CHECK(r.st() == BoardState::ARMED || r.st() == BoardState::DISARMED);
+      r.run(1000);
+      CHECK(r.st() == BoardState::DISARMED && r.fault() == FaultCode::NONE);
+      // Only a new ARMED request (the operator enabling the drive) arms it.
+      r.drive(0.0f);
       r.run(100);
       CHECK(r.st() == BoardState::ARMED && r.fault() == FaultCode::NONE);
       const auto c = r.s.stall_counts();
@@ -152,10 +169,10 @@ int main() {
     const StopCase cases[] = {
         {RequestedState::DISARMED, ControlMode::VELOCITY, 1.5f, 0, true},
         {RequestedState::ESTOP, ControlMode::VELOCITY, 1.5f, 0, true},
-        {RequestedState::SAFE_STOP, ControlMode::VELOCITY, 1.5f, 0, true},
-        {RequestedState::ARMED, ControlMode::COAST, 0, 0, true},
-        {RequestedState::ARMED, ControlMode::HOLD, 0, 0, true},
-        {RequestedState::ARMED, ControlMode::VELOCITY, 0, 0, true},
+        {RequestedState::SAFE_STOP, ControlMode::VELOCITY, 1.5f, 0, false},
+        {RequestedState::ARMED, ControlMode::COAST, 0, 0, false},
+        {RequestedState::ARMED, ControlMode::HOLD, 0, 0, false},
+        {RequestedState::ARMED, ControlMode::VELOCITY, 0, 0, false},
         {RequestedState::ARMED, ControlMode::VELOCITY, 0.05f, 0, false},
         {RequestedState::ARMED, ControlMode::VELOCITY, -1.5f, 0, false},
         {RequestedState::ARMED, ControlMode::TORQUE, 0, 0, false},
@@ -171,23 +188,23 @@ int main() {
       const int took = r.run_until_clear(3000);
       CHECK((took > 0) == (kOn && c.stop));
     }
-    // Interrupted: 0.9 s of stop, a moment of motion, then a full second again.
+    // Interrupted: 0.9 s disarmed, a moment of an ARMED request, then a full second again.
     Rig r;
     armed(r);
     r.stall();
-    r.drive(0.0f);
+    r.disarm();
     r.run(900);
     CHECK(r.st() == BoardState::FAULT);
-    r.drive(1.0f);
-    r.run(100);
     r.drive(0.0f);
+    r.run(100);
+    r.disarm();
     const int took = r.run_until_clear(3000);
     CHECK(kOn ? (took >= (int)motor::kStallAutoClearMs) : took < 0);
     // Stale: the stream stops while faulted. Never clears on silence.
     Rig q;
     armed(q);
     q.stall();
-    q.drive(0.0f);
+    q.disarm();
     q.run(100);
     q.run(5000, /*send=*/false);
     CHECK(q.st() == BoardState::FAULT && q.fault() == FaultCode::STALL);
@@ -199,7 +216,7 @@ int main() {
     for (uint32_t n = 1; n <= motor::kStallLatchCount; n++) {
       armed(r);
       r.stall();
-      r.drive(0.0f);
+      r.disarm();
       const int took = r.run_until_clear(5000);
       if (n < motor::kStallLatchCount) {
         CHECK(took > 0);
@@ -222,7 +239,7 @@ int main() {
     g_fake_now_us += (int64_t)motor::kStallLatchWindowMs * 1000;
     armed(r);
     r.stall();
-    r.drive(0.0f);
+    r.disarm();
     CHECK(r.run_until_clear(5000) > 0);
   }
 
