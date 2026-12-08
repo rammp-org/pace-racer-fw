@@ -246,9 +246,9 @@ a pulled hall line faulted within one sample; a hand-held wheel faulted about
 pattern that the STALL guard caught in 3 s.
 
 Hub20 since D58 (fw 0.4.26, `main/stuck_wheel.hpp`): a wheel asked to move
-(target and setpoint over 10 rpm) that takes no hall step for 0.30 s is
+(target and setpoint over 10 rpm) that takes no hall step for 0.20 s is
 *stuck*. While stuck the speed setpoint holds at 15 rpm instead of ramping to
-the command, the integrator ramps at 10 A/s toward a 20 A clamp (never above
+the command, the integrator ramps at 25 A/s toward a 25 A clamp (never above
 the ceiling in force; the ramp pauses, and the error integrates as usual,
 while the wheel is faster than the hold), and the third net hall step past
 where it stuck (more than the stall guard's 2-step "no motion", so a blocked
