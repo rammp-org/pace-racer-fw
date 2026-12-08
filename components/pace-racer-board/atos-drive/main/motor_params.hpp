@@ -280,8 +280,8 @@ inline constexpr uint32_t kSoftFaultReportMs = 1000;
 
 // Stuck wheel (D58, stuck_wheel.hpp): hall feedback, speed sub-mode only. Each
 // constant's off value (in the comment, and what every other profile uses)
-// restores the behaviour before D58 exactly. hub20 values are first guesses,
-// to be tuned on the chair; nothing here has run on a wheel yet.
+// restores the behaviour before D58 exactly. hub20 values as driven on the
+// chair on 2026-12-08 (a handful of twists on one floor, not a tuning study).
 #if defined(ATOS_MOTOR_HUB20)
 // Stuck = target and setpoint above kStuckMinTargetRpm for kStuckNoStepS and
 // no hall step for kStuckNoStepS. Off: 0 (never stuck: every other stuck

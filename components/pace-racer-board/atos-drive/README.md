@@ -248,7 +248,7 @@ pattern that the STALL guard caught in 3 s.
 Hub20 since D58 (fw 0.4.26, `main/stuck_wheel.hpp`): a wheel asked to move
 (target and setpoint over 10 rpm) that takes no hall step for 0.20 s is
 *stuck*. While stuck the speed setpoint holds at 15 rpm instead of ramping to
-the command, the integrator ramps at 25 A/s toward a 20 A clamp (never above
+the command, the integrator ramps at 25 A/s toward a 25 A clamp (never above
 the ceiling in force; the ramp pauses, and the error integrates as usual,
 while the wheel is faster than the hold), and the third net hall step past
 where it stuck (more than the stall guard's 2-step "no motion", so a blocked
@@ -265,7 +265,8 @@ before. Since image c the stuck clamp is 25 A: the chair's left wheel needed 25 
 is in the code but off on hub20: it did not help in the model. The stall
 guard also counts a stuck wheel as asked to move, so the stuck threshold may
 later go below 10 rpm. Every constant is in `motor_params.hpp` with its off value; the
-other profiles use the off values. First guesses, not yet run on a wheel.
+other profiles use the off values. Driven on the chair on 2026-12-08: a
+handful of twists on one floor, not a tuning study.
 
 Hub20 also slews the iq reference (D40, `kIqSlewAPerMs`, 2 A/ms): a rising
 |iq| grows at most that fast in every hall sub-mode, torque included; a
