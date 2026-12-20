@@ -205,6 +205,18 @@ inline constexpr bool kQuietConsole = true;
 inline constexpr bool kQuietConsole = false;
 #endif
 
+/// Rows in the capture ring behind 'cap'/'capdump' and capture module 0x30
+/// (3 floats, 12 B per row). The bench profiles keep 3000 rows (36 KB of
+/// static RAM), enough for 150 ms of a 20 kHz R/L trace. A sealed wheel runs
+/// on ~41 KB of heap, so hub20 keeps 512 rows (6 KB, 25 ms at 20 kHz, 0.5 s
+/// at 1 kHz): the default 'rl' step (15 ms, 300 rows) and a 'cap' at the
+/// default 1 kHz still fit, and 'cap'/'rl' clamp their length to it.
+#if defined(ATOS_MOTOR_HUB20)
+inline constexpr int kCapRows = 512;
+#else
+inline constexpr int kCapRows = 3000;
+#endif
+
 /// Hall speed-loop gains (A/rpm, A/rpm-s) for a wheel: hub20 carries an entry per drive
 /// wheel, every other profile and an unassigned axis get the profile's kSpeedKpHall /
 /// kSpeedKiHall. Axis numbers are rammp::AxisId (2 = drive_left, 3 = drive_right).
