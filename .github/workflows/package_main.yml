@@ -66,7 +66,9 @@ jobs:
         path: '.'
         target: ${{ env.IDF_TARGET }}
         extra_docker_args: ${{ env.IDF_CACHE_DOCKER_ARGS }}
-        command: ccache --zero-stats && idf.py build && ccache --show-stats --verbose
+        # the third command records the esptool version this build used, so
+        # that the programmer below is packaged with the same one
+        command: 'ccache --zero-stats && idf.py build && python -m esptool version | tail -1 > build/esptool_version.txt && ccache --show-stats --verbose'
 
     - name: Upload Build Outputs
       uses: actions/upload-artifact@v4
@@ -80,6 +82,7 @@ jobs:
           build/partition_table/partition-table.bin
           build/flasher_args.json
           build/flash_args
+          build/esptool_version.txt
 
     - name: Attach files to release
       uses: softprops/action-gh-release@v2
@@ -112,7 +115,7 @@ jobs:
         os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: esp-cpp/esp-packaged-programmer-action@v1.0.5
+      - uses: esp-cpp/esp-packaged-programmer-action@v1
         with:
           zipfile-id: ${{ needs.build.outputs.zipfile-id }}
           programmer-name: 'pace-racer-fw-programmer'
